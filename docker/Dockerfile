@@ -36,7 +36,7 @@ RUN cargo build --release --locked --offline --bin dotk-indexer
 FROM alpine:3.24
 
 COPY --from=builder /work/target/release/dotk-indexer /usr/local/bin/
-COPY --from=builder /work/LICENSE /work/NOTICE /work/src/fonts/OFL.txt /usr/share/licenses/dotk-indexer/
+COPY --from=builder /work/LICENSE /work/src/fonts/OFL.txt /usr/share/licenses/dotk-indexer/
 
 RUN install -d -o 13337 -g 13337 /data
 WORKDIR /data

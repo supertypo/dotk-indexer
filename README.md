@@ -66,5 +66,5 @@ cargo test
 
 ## License
 
-AGPL-3.0-only, with the additional terms in [NOTICE](NOTICE). The fonts in `src/fonts` are under the SIL
-Open Font License 1.1, in [src/fonts/OFL.txt](src/fonts/OFL.txt).
+[MIT](LICENSE). The fonts in `src/fonts` are under the SIL Open Font License 1.1, in
+[src/fonts/OFL.txt](src/fonts/OFL.txt).

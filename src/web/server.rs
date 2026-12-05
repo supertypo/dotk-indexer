@@ -48,7 +48,7 @@ pub(super) const HEALTH_TAG: &str = "health";
                        the registry covenant id, so a caller can check it with one UTXO query to a \
                        Kaspa node.",
         contact(name = "dotk.name", email = "s@dotk.name"),
-        license(name = "AGPL-3.0-only", url = "https://www.gnu.org/licenses/agpl-3.0.html")
+        license(name = "MIT", url = "https://opensource.org/license/mit")
     ),
     tags(
         (name = REGISTRY_TAG, description = "Name, address and keyspace queries"),

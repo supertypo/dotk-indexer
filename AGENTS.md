@@ -39,7 +39,7 @@ indexer is and how to run it.
   binds every transaction. It never submits an evict that costs more than its bounty.
 - `genesis/*.json` are the generated manifests of the deployments. Never edit them by hand.
 - The status page and the gateway pages are self-contained HTML with no third-party asset. Keep
-  their credit footer, which NOTICE requires.
+  their credit footer.
 - The documentation is this file and a short README.md, beside the license files. Keep no other
   document, and no file of follow-ups.
 - Code carries almost no comments. A comment states a non-obvious, important fact, in the fewest
