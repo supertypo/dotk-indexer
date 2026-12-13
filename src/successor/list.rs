@@ -3,93 +3,74 @@
 use std::collections::BTreeSet;
 
 use anyhow::Result;
-use dotk_core::state::OwnerType;
-use dotk_core::v2::{Leaf, merkle};
+use dotk_core::state::{OwnerType, Status};
+use dotk_core::v2::Leaf;
+use dotk_core::v2::migration::{OldDeed, OldRegistry, OwnerRecord, migration_list};
 use sqlx::PgConnection;
 
 use crate::convert::hex32;
 use crate::db;
-use crate::model::{DeedRow, Registry, RowKind};
+use crate::model::{DeedRow, HistoryOp, Registry, RowKind};
 
 /// Why the indexer holds no list. Each one withholds the switchover.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListError {
     /// A deed whose owner the indexer cannot name, so its leaf is unknown.
     OwnerUnknown([u8; 32]),
-    /// A name held by a contract whose history shows no seller.
-    NoSeller(String),
-    Invalid(String),
+    Refused(String),
 }
 
 impl std::fmt::Display for ListError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::OwnerUnknown(key) => write!(f, "the owner of key {} is unknown at the cutoff", hex32(key)),
-            Self::NoSeller(name) => write!(f, "the history of {name} shows no seller"),
-            Self::Invalid(why) => write!(f, "{why}"),
+            Self::Refused(why) => f.write_str(why),
         }
     }
 }
 
-fn is_key_owner(t: u8) -> bool {
-    matches!(OwnerType::from_byte(t), Some(OwnerType::Pubkey | OwnerType::P2pkEcdsaEven | OwnerType::P2pkEcdsaOdd))
-}
-
-/// Whether the list copies an owner as it is.
-fn copied(t: u8, owner: &[u8; 32], sellers: &BTreeSet<[u8; 32]>) -> bool {
-    is_key_owner(t) || (t == OwnerType::ScriptHash as u8 && !sellers.contains(owner))
-}
-
-/// The list from the predecessor's current rows, which the caller reads at the cutoff. A name
-/// whose owner the list does not copy goes to the last copied owner in its history.
+/// The list from the predecessor's current rows and their history, which the caller reads at the
+/// cutoff. `sellers` holds the `0x03` owners whose names go to their sellers.
 pub async fn build_list(conn: &mut PgConnection, sellers: &BTreeSet<[u8; 32]>) -> Result<std::result::Result<Vec<Leaf>, ListError>> {
-    let mut leaves = Vec::new();
+    let mut old = OldRegistry::default();
     for (key, row) in db::all_deeds(conn).await? {
         match row.kind {
             RowKind::Pending => continue,
             RowKind::OwnerUnknown => return Ok(Err(ListError::OwnerUnknown(key))),
             RowKind::Active => {}
         }
-        let (Some(name), Some(t), Some(owner)) = (row.name.clone(), row.owner_type, row.owner) else {
+        let (Some(name), Some(owner)) = (row.name.clone(), owner_of(&row)) else {
             return Ok(Err(ListError::OwnerUnknown(key)));
         };
-        let (t, owner) = if copied(t, &owner, sellers) {
-            (t, owner)
-        } else {
-            match seller(conn, &key, sellers).await? {
-                Some(s) => s,
-                None => return Ok(Err(ListError::NoSeller(name))),
-            }
-        };
-        let Some(owner_type) = OwnerType::from_byte(t) else {
-            return Ok(Err(ListError::Invalid(format!("{name} has the unknown owner type {t}"))));
-        };
-        match Leaf::new(&name, owner_type, owner) {
-            Ok(leaf) => leaves.push(leaf),
-            Err(why) => return Ok(Err(ListError::Invalid(format!("{name}: {why}")))),
+        let mut history = lifetime(conn, &key).await?;
+        if history.last().map(|r| (r.owner_type, r.owner)) != Some(owner) {
+            history.push(OwnerRecord { owner_type: owner.0, owner: owner.1, txid: [0; 32] });
         }
+        old.deeds.insert(key, OldDeed { status: Status::Active, name: Some(name), history });
     }
-    let leaves = match merkle::sorted(leaves) {
-        Ok(l) => l,
-        Err(why) => return Ok(Err(ListError::Invalid(why))),
-    };
-    if leaves.is_empty() || leaves.len() as u64 > merkle::MAX_LEAVES {
-        return Ok(Err(ListError::Invalid(format!("{} names is no list that a root can cover", leaves.len()))));
-    }
-    Ok(Ok(leaves))
+    Ok(migration_list(&old, sellers).map(|m| m.into_iter().map(|m| m.leaf).collect()).map_err(ListError::Refused))
 }
 
-/// The newest owner of the name's current lifetime that the list copies. A release ends a
-/// lifetime, so an owner before it never counts.
-async fn seller(conn: &mut PgConnection, key: &[u8; 32], sellers: &BTreeSet<[u8; 32]>) -> Result<Option<(u8, [u8; 32])>> {
+fn owner_of(row: &DeedRow) -> Option<(OwnerType, [u8; 32])> {
+    Some((OwnerType::from_byte(row.owner_type?)?, row.owner?))
+}
+
+/// The owners of the name's current lifetime, oldest first. A release or an eviction ends a
+/// lifetime, and an activation starts one.
+async fn lifetime(conn: &mut PgConnection, key: &[u8; 32]) -> Result<Vec<OwnerRecord>> {
     let rows = db::history_page(conn, key, i64::MAX, 0).await?;
+    let mut out = Vec::new();
     for stored in rows.into_iter().filter(|s| s.row.registry == Registry::Predecessor) {
-        let Some(state) = stored.row.state else { return Ok(None) };
-        if let DeedRow { kind: RowKind::Active, owner_type: Some(t), owner: Some(owner), .. } = state
-            && copied(t, &owner, sellers)
+        let Some(state) = &stored.row.state else { break };
+        if let Some((owner_type, owner)) = owner_of(state).filter(|_| state.kind == RowKind::Active)
+            && out.last().is_none_or(|r: &OwnerRecord| (r.owner_type, r.owner) != (owner_type, owner))
         {
-            return Ok(Some((t, owner)));
+            out.push(OwnerRecord { owner_type, owner, txid: stored.row.txid });
+        }
+        if stored.row.op == HistoryOp::Activate {
+            break;
         }
     }
-    Ok(None)
+    out.reverse();
+    Ok(out)
 }

@@ -1476,7 +1476,7 @@ checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 [[package]]
 name = "dotk-core"
 version = "0.14.0"
-source = "git+https://github.com/supertypo/dotk-core?branch=v2#7431e142c355be7f8c5509ac45f286d7d97e3c15"
+source = "git+https://github.com/supertypo/dotk-core?branch=v2#b2a494643d41480d114ae4d361dccbb9daa53244"
 dependencies = [
  "anyhow",
  "blake2b_simd",
