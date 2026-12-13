@@ -118,7 +118,8 @@ pub struct CliArgs {
     #[arg(long, env = "DOTK_SUCCESSOR_MANIFEST", help_heading = "Successor")]
     pub successor_manifest: Option<PathBuf>,
     /// A JSON array of hex P2SH owners whose names the migration list returns to their sellers:
-    /// the proven listing escrows and the exception list.
+    /// the proven listing escrows and the exception list. Required with a successor, and `[]`
+    /// states that there is none.
     #[arg(long, env = "DOTK_MIGRATION_SELLERS", requires = "successor_manifest", help_heading = "Successor")]
     pub migration_sellers: Option<PathBuf>,
     /// Kaspa network. Selects which built-in deployment to serve.

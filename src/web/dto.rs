@@ -817,6 +817,8 @@ pub(super) struct SuccessorHealth {
     /// The root on chain differs from the root of this indexer's own list. The indexer then
     /// never switches, and `/health` answers 503.
     pub(super) root_mismatch: bool,
+    /// blake3 of the sellers file that the list returns names to, hex.
+    pub(super) sellers_hash: String,
     /// The root and the leaf count of this indexer's own migration list, hex and decimal.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]

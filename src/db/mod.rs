@@ -32,10 +32,11 @@ pub use journal::{
     prune_events_below,
 };
 pub use successor::{
-    CommitRow, SuccessorGap, all_commits, all_successor_gaps, append_successor_event, commits_by_funder, delete_commit,
-    delete_commit_if_matches, delete_migration_list, delete_successor_events_for_block, delete_successor_gap, get_commit,
-    get_successor_gap, migration_list, prune_successor_events_below, successor_event_exists, successor_events_for_block_desc,
-    top_successor_gap, upsert_commit, upsert_successor_gap, write_migration_list,
+    CommitRow, StoredOwner, SuccessorEventRow, SuccessorGap, all_commits, all_successor_gaps, append_successor_event,
+    commits_by_funder, delete_commit, delete_commit_if_matches, delete_migration_list, delete_successor_events_for_block,
+    delete_successor_gap, get_commit, get_successor_gap, migration_list, prune_successor_events_below, stored_lifetime,
+    successor_event_exists, successor_events_for_block_desc, successor_events_from, top_successor_gap, upsert_commit,
+    upsert_successor_gap, write_migration_list, write_stored_lifetime,
 };
 pub use vars::{VAR_HISTORY_EPOCH, VAR_VCP_CHECKPOINT, get_var, get_var_for_update, has_checkpoint, rotate_history_epoch, set_var};
 
@@ -258,7 +259,7 @@ pub async fn drop_schema(pool: &PgPool) -> Result<()> {
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS history; DROP TABLE IF EXISTS events; DROP TABLE IF EXISTS successor_events; \
          DROP TABLE IF EXISTS successor_deeds; DROP TABLE IF EXISTS successor_gaps; DROP TABLE IF EXISTS commits; \
-         DROP TABLE IF EXISTS migration_list; \
+         DROP TABLE IF EXISTS migration_list; DROP TABLE IF EXISTS predecessor_lifetimes; \
          DROP TYPE IF EXISTS deed_state; DROP TYPE IF EXISTS gap_row; DROP TYPE IF EXISTS card_mark; \
          DROP TABLE IF EXISTS deeds; DROP TABLE IF EXISTS gaps; DROP TABLE IF EXISTS cards; DROP TABLE IF EXISTS vars; \
          DROP TABLE IF EXISTS _sqlx_migrations",

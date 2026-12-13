@@ -56,10 +56,12 @@ fn owner_of(row: &DeedRow) -> Option<(OwnerType, [u8; 32])> {
 }
 
 /// The owners of the name's current lifetime, oldest first. A release or an eviction ends a
-/// lifetime, and an activation starts one.
-async fn lifetime(conn: &mut PgConnection, key: &[u8; 32]) -> Result<Vec<OwnerRecord>> {
+/// lifetime, and an activation starts one. History that does not reach back to the activation, as after a snapshot import, starts from
+/// the owners that the snapshot carried.
+pub async fn lifetime(conn: &mut PgConnection, key: &[u8; 32]) -> Result<Vec<OwnerRecord>> {
     let rows = db::history_page(conn, key, i64::MAX, 0).await?;
     let mut out = Vec::new();
+    let mut saw_start = false;
     for stored in rows.into_iter().filter(|s| s.row.registry == Registry::Predecessor) {
         let Some(state) = &stored.row.state else { break };
         if let Some((owner_type, owner)) = owner_of(state).filter(|_| state.kind == RowKind::Active)
@@ -68,9 +70,24 @@ async fn lifetime(conn: &mut PgConnection, key: &[u8; 32]) -> Result<Vec<OwnerRe
             out.push(OwnerRecord { owner_type, owner, txid: stored.row.txid });
         }
         if stored.row.op == HistoryOp::Activate {
+            saw_start = true;
             break;
         }
     }
     out.reverse();
-    Ok(out)
+    if saw_start {
+        return Ok(out);
+    }
+    let mut full: Vec<OwnerRecord> = Vec::new();
+    for o in db::stored_lifetime(conn, key).await? {
+        let owner_type =
+            OwnerType::from_byte(o.owner_type).ok_or_else(|| anyhow::anyhow!("a stored owner type {:#04x}", o.owner_type))?;
+        full.push(OwnerRecord { owner_type, owner: o.owner, txid: o.txid });
+    }
+    for r in out {
+        if full.last().is_none_or(|l| (l.owner_type, l.owner) != (r.owner_type, r.owner)) {
+            full.push(r);
+        }
+    }
+    Ok(full)
 }

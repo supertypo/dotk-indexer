@@ -56,7 +56,8 @@ pub(crate) async fn export_rows(
     let deeds = db::all_deeds(&mut tx).await?;
     let cards = db::unswept_cards(&mut tx).await?;
     let events = resume_events(&mut tx, resume_window).await?;
-    let successor = super::successor::export(&mut tx).await?;
+    let events_from = events.iter().map(|e| e.blue_score).min();
+    let successor = super::successor::export(&mut tx, events_from).await?;
     tx.commit().await?;
     let export = Snapshot {
         proven: false,

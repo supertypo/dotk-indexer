@@ -24,13 +24,26 @@ pub struct Facts {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    BeforeOpen { daa: u64, open_daa: u64 },
+    BeforeOpen {
+        daa: u64,
+        open_daa: u64,
+    },
     NoTopGap,
     NoRoot,
     EmptyList,
-    Incomplete { next: u64, count: u64 },
+    Incomplete {
+        next: u64,
+        count: u64,
+    },
     NoList(String),
-    RootMismatch { chain_root: [u8; 32], chain_count: u64, own_root: [u8; 32], own_count: u64 },
+    RootMismatch {
+        chain_root: [u8; 32],
+        chain_count: u64,
+        own_root: [u8; 32],
+        own_count: u64,
+    },
+    /// The node does not hold the top gap where the row says.
+    TopGapUnproven,
 }
 
 impl std::fmt::Display for Refusal {
@@ -42,6 +55,7 @@ impl std::fmt::Display for Refusal {
             Self::EmptyList => f.write_str("the top gap holds a root over no leaves"),
             Self::Incomplete { next, count } => write!(f, "the migration is at leaf {next} of {count}"),
             Self::NoList(why) => write!(f, "this indexer holds no migration list: {why}"),
+            Self::TopGapUnproven => f.write_str("the node does not hold the top gap that the rule read"),
             Self::RootMismatch { chain_root, chain_count, own_root, own_count } => write!(
                 f,
                 "the root on chain, {} over {chain_count} leaves, is not the root of this indexer's list, {} over {own_count}",
@@ -85,10 +99,14 @@ pub struct Switchover {
     /// Set as soon as a root on chain differs from this indexer's list, during the review too.
     pub root_mismatch: bool,
     pub facts: Facts,
+    /// The outpoint of the top gap that the rule read.
+    pub top_outpoint: Option<([u8; 32], u32)>,
 }
 
 pub async fn evaluate(conn: &mut PgConnection, s: &Successor, daa: u64) -> Result<Switchover> {
-    let top = db::top_successor_gap(conn).await?.map(|g| g.state);
+    let top_row = db::top_successor_gap(conn).await?;
+    let top_outpoint = top_row.as_ref().map(|g| (g.txid, g.index));
+    let top = top_row.map(|g| g.state);
     let list = match db::get_var(conn, VAR_MIGRATION_LIST).await?.as_deref() {
         None => Err("the chain has not reached the cutoff".to_string()),
         Some("built" | "imported") => {
@@ -101,7 +119,7 @@ pub async fn evaluate(conn: &mut PgConnection, s: &Successor, daa: u64) -> Resul
     let verdict = rule(s.genesis.params.open_daa, &facts);
     let root_mismatch =
         top.filter(|t| t.root != ZERO32).is_some_and(|t| matches!(mismatch(&t, &facts.list), Err(Refusal::RootMismatch { .. })));
-    Ok(Switchover { switched: verdict.is_ok(), refusal: verdict.err(), root_mismatch, facts })
+    Ok(Switchover { switched: verdict.is_ok(), refusal: verdict.err(), root_mismatch, facts, top_outpoint })
 }
 
 /// Evaluates against the last committed block and publishes the result. The status keeps the
@@ -109,9 +127,16 @@ pub async fn evaluate(conn: &mut PgConnection, s: &Successor, daa: u64) -> Resul
 pub async fn refresh(app: &App) {
     let Some(s) = &app.deployment.successor else { return };
     let daa = app.progress.last_block_daa_score.load(std::sync::atomic::Ordering::Relaxed);
+    let was_switched = s.is_current();
     let result = async {
         let mut conn = app.backends.db.acquire().await?;
-        evaluate(&mut conn, s, daa).await
+        let mut next = evaluate(&mut conn, s, daa).await?;
+        drop(conn);
+        if next.switched && !was_switched && !top_gap_on_node(app, s, &next).await? {
+            next.switched = false;
+            next.refusal = Some(Refusal::TopGapUnproven);
+        }
+        anyhow::Ok(next)
     }
     .await;
     match result {
@@ -134,6 +159,16 @@ pub async fn refresh(app: &App) {
         }
         Err(e) => log::warn!("evaluating the switchover failed (previous result kept): {e:#}"),
     }
+}
+
+/// The rule reads indexed rows, so the first switch asks the node for the top gap itself.
+async fn top_gap_on_node(app: &App, s: &Successor, sw: &Switchover) -> Result<bool> {
+    let (Some(top), Some(outpoint)) = (sw.facts.top, sw.top_outpoint) else { return Ok(false) };
+    let spk = kaspa_consensus_core::tx::ScriptPublicKey::from_vec(0, s.templates.gap.p2sh_spk(&top.encode())?);
+    let addr = kaspa_txscript::extract_script_pub_key_address(&spk, app.deployment.prefix)
+        .map_err(|e| anyhow::anyhow!("the top gap's script has no address: {e}"))?;
+    let hits = app.backends.kaspad.utxos_by_addresses(std::slice::from_ref(&addr)).await?;
+    Ok(hits.iter().any(|h| (h.txid, h.index) == outpoint && h.covenant_id.as_deref() == Some(s.covenant_id_hex())))
 }
 
 #[cfg(test)]

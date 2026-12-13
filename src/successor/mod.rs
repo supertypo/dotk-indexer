@@ -15,8 +15,8 @@ use anyhow::{Context, Result, ensure};
 use axum::body::Bytes;
 use dotk_core::v2::{GenesisFile, Templates};
 
-pub use apply::{VAR_MIGRATION_LIST, after_block, before_block, undo_block};
-pub use list::{ListError, build_list};
+pub use apply::{VAR_MIGRATION_LIST, VAR_PRE_CUTOFF, after_block, before_block, undo_block};
+pub use list::{ListError, build_list, lifetime};
 pub use selftest::{SuccessorVerdict, partition_fault};
 pub use switchover::{Facts, Refusal, Switchover, evaluate, refresh, rule};
 
@@ -31,6 +31,8 @@ pub struct Successor {
     pub covenant_id: [u8; 32],
     /// The P2SH owners whose names go to their sellers.
     pub sellers: BTreeSet<[u8; 32]>,
+    /// blake3 of the sellers file, which `/health` publishes so anyone can compare it.
+    pub sellers_hash: [u8; 32],
     pub status: RwLock<Status>,
 }
 
@@ -44,10 +46,8 @@ pub struct Status {
 impl Successor {
     pub fn load(manifest: &Path, sellers: Option<&Path>, network: &str, predecessor: &str) -> Result<Self> {
         let raw = std::fs::read(manifest).with_context(|| format!("reading {}", manifest.display()))?;
-        let sellers = match sellers {
-            Some(path) => std::fs::read(path).with_context(|| format!("reading {}", path.display()))?,
-            None => b"[]".to_vec(),
-        };
+        let path = sellers.context("a successor needs --migration-sellers, and an empty JSON array states that there is none")?;
+        let sellers = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         Self::parse(raw, &sellers, network, predecessor)
     }
 
@@ -63,9 +63,19 @@ impl Successor {
         genesis.verify_genesis_binding().context("the successor manifest")?;
         let templates = Templates::from_manifest(&genesis).context("the successor manifest")?;
         let covenant_id = unhex32(&genesis.registry_covenant_id).context("the successor's covenant id")?;
+        let sellers_raw = sellers;
         let sellers: Vec<String> = serde_json::from_slice(sellers).context("the migration sellers are a JSON array of hex owners")?;
         let sellers = sellers.iter().map(|s| unhex32(s)).collect::<Result<BTreeSet<_>>>().context("a migration seller")?;
-        Ok(Self { genesis, genesis_raw: Tagged::new(raw), templates, covenant_id, sellers, status: RwLock::new(Status::default()) })
+        let sellers_hash = dotk_core::blake3_32(sellers_raw);
+        Ok(Self {
+            genesis,
+            genesis_raw: Tagged::new(raw),
+            templates,
+            covenant_id,
+            sellers,
+            sellers_hash,
+            status: RwLock::new(Status::default()),
+        })
     }
 
     pub fn covenant_id_hex(&self) -> &str {

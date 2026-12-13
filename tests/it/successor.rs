@@ -36,9 +36,14 @@ fn id() -> String {
     manifest().0.registry_covenant_id.clone()
 }
 
+fn no_sellers() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/it/fixtures/no_sellers.json")
+}
+
 fn args() -> CliArgs {
     let mut a = fast_args();
     a.successor_manifest = Some(manifest_path());
+    a.migration_sellers = Some(no_sellers());
     a
 }
 
@@ -509,7 +514,7 @@ async fn a_snapshot_taken_after_the_switchover_bootstraps_a_fresh_indexer() {
 
     let pool_b = fresh_pool("succ_snap_b").await;
     db::migrate(&pool_b).await.unwrap();
-    let succ = Successor::load(&manifest_path(), None, "testnet-10", REGISTRY_COVENANT_ID).unwrap();
+    let succ = Successor::load(&manifest_path(), Some(&no_sellers()), "testnet-10", REGISTRY_COVENANT_ID).unwrap();
     let (checkpoint, _) = snapshot::import_with(&pool_b, &parsed, &genesis_file(), Some(&succ)).await.unwrap();
     let hb = Harness::boot(pool_b, ha.sim.clone(), args(), checkpoint);
     mine(&hb, vec![]).await;
@@ -556,4 +561,48 @@ async fn a_listed_seller_contract_sends_the_name_back_to_its_seller() {
     .unwrap();
     assert_eq!(list, expected);
     h.stop().await;
+}
+
+#[test]
+fn a_successor_without_a_sellers_file_is_refused() {
+    assert!(Successor::load(&manifest_path(), None, "testnet-10", REGISTRY_COVENANT_ID).is_err());
+}
+
+/// A snapshot carries no history, so a fresh indexer that boots below the cutoff still needs each
+/// contract-held name's owners from before the contract to build the list.
+#[tokio::test]
+async fn a_snapshot_taken_below_the_cutoff_still_builds_the_list() {
+    let escrow = [0x5D; 32];
+    let sellers = std::env::temp_dir().join(format!("dotk-sellers-pre-{}.json", std::process::id()));
+    std::fs::write(&sellers, format!("[\"{}\"]", faster_hex::hex_string(&escrow))).unwrap();
+    let mut a = args();
+    a.migration_sellers = Some(sellers.clone());
+    let (ha, mut w) = standard_boot("succ_pre_a", a.clone()).await;
+    let (s1, a1) = w.register("alice", &OWNER_A);
+    let (s2, a2) = w.register("bob", &OWNER_B);
+    ha.sim.add_block(vec![s1, a1, s2, a2]);
+    let held = w.transfer_to_script("alice", &escrow);
+    mine(&ha, vec![held]).await;
+
+    let window = snapshot::export_event_window(ha.app.deployment.net_bps);
+    let snap = snapshot::export(&ha.app.backends.db, REGISTRY_COVENANT_ID, window, std::time::Duration::ZERO).await.unwrap();
+    let parsed: snapshot::Snapshot = serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
+    let section = parsed.successor.as_ref().unwrap();
+    assert!(section.pre_cutoff && !section.lifetimes.is_empty(), "the section carries the lifetimes below the cutoff");
+
+    let pool_b = fresh_pool("succ_pre_b").await;
+    db::migrate(&pool_b).await.unwrap();
+    let succ = Successor::load(&manifest_path(), Some(&sellers), "testnet-10", REGISTRY_COVENANT_ID).unwrap();
+    let (checkpoint, _) = snapshot::import_with(&pool_b, &parsed, &genesis_file(), Some(&succ)).await.unwrap();
+    let hb = Harness::boot(pool_b, ha.sim.clone(), a, checkpoint);
+    hb.sim.advance_daa(manifest().0.params.cutoff_daa);
+    hb.sim.add_block(vec![]);
+    hb.wait_until("the migration list", || async { list_status(&hb).await.is_some() }).await;
+    std::fs::remove_file(&sellers).unwrap();
+    assert_eq!(list_status(&hb).await.as_deref(), Some("built"));
+    let mut conn = hb.app.backends.db.acquire().await.unwrap();
+    assert_eq!(db::migration_list(&mut conn).await.unwrap(), leaves(&NAMES), "alice goes back to her seller");
+    drop(conn);
+    ha.stop().await;
+    hb.stop().await;
 }

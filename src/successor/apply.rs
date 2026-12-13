@@ -18,7 +18,7 @@ use crate::model::{CardChange, CardRow, DeedRow, HistoryOp, HistoryRow, Registry
 
 /// Set once the pipeline has applied a block below the cutoff, so a crossing it sees later is
 /// the real one.
-pub(super) const VAR_PRE_CUTOFF: &str = "successor_pre_cutoff";
+pub const VAR_PRE_CUTOFF: &str = "successor_pre_cutoff";
 /// `built`, `imported`, or why the indexer holds no list.
 pub const VAR_MIGRATION_LIST: &str = "migration_list";
 
@@ -118,7 +118,7 @@ pub async fn after_block(conn: &mut PgConnection, s: &Successor, block: &ChainBl
             continue;
         }
         let mut undo = Vec::new();
-        spend_commits(conn, s, tx, &mut undo).await?;
+        spend_commits(conn, tx, &mut undo).await?;
         add_commits(conn, s, block, tx, &mut undo).await?;
         let mut history = None;
         if tx.lineage.as_deref() == Some(s.covenant_id_hex()) {
@@ -151,12 +151,8 @@ pub async fn after_block(conn: &mut PgConnection, s: &Successor, block: &ChainBl
     u32::try_from(seq).context("successor event count")
 }
 
-async fn spend_commits(conn: &mut PgConnection, s: &Successor, tx: &AcceptedTx, undo: &mut Vec<Undo>) -> Result<()> {
-    for (i, sig) in tx.sig_scripts.iter().enumerate() {
-        if s.templates.decode_commit_input(sig).is_err() {
-            continue;
-        }
-        let &(txid, idx) = tx.spent.get(i).context("the node names no outpoint for a commit input")?;
+async fn spend_commits(conn: &mut PgConnection, tx: &AcceptedTx, undo: &mut Vec<Undo>) -> Result<()> {
+    for &(txid, idx) in &tx.spent {
         if let Some(prev) = db::get_commit(conn, &txid, idx).await? {
             db::delete_commit(conn, &txid, idx).await?;
             undo.push(Undo::Commit { txid, idx, prev: Some(prev) });

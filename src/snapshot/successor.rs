@@ -12,7 +12,7 @@ use super::format::ExportDeed;
 use crate::convert::{hex32, unhex32};
 use crate::db::{self, CommitRow, SuccessorGap};
 use crate::model::{DeedRow, OwnerTypeParam, Registry, RowKind};
-use crate::successor::{Successor, VAR_MIGRATION_LIST};
+use crate::successor::{Successor, VAR_MIGRATION_LIST, VAR_PRE_CUTOFF, lifetime};
 
 /// The var that names the successor an export describes.
 pub const VAR_SUCCESSOR: &str = "successor_covenant_id";
@@ -28,6 +28,41 @@ pub struct SuccessorSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub migration_list: Option<Vec<ExportLeaf>>,
+    /// The exporter's state lies below the cutoff, so an importer builds the list itself.
+    #[serde(default)]
+    pub pre_cutoff: bool,
+    /// Before the list exists: the lifetime owners of each contract-held name, which a list
+    /// needs and the snapshot's history does not carry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifetimes: Vec<ExportLifetime>,
+    /// The successor journal for the resume window, so a reorg after import undoes it too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<ExportSuccessorEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportLifetime {
+    pub key: String,
+    pub owners: Vec<ExportOwner>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportOwner {
+    #[schema(value_type = OwnerTypeParam)]
+    pub owner_type: u8,
+    pub owner: String,
+    pub txid: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportSuccessorEvent {
+    pub block_hash: String,
+    pub seq: i32,
+    pub blue_score: u64,
+    pub undo: String,
 }
 
 /// Binary fields are hex.
@@ -108,14 +143,25 @@ impl TryFrom<&ExportCommit> for CommitRow {
     }
 }
 
-pub(super) async fn export(conn: &mut PgConnection) -> Result<Option<SuccessorSnapshot>> {
+pub(super) async fn export(conn: &mut PgConnection, events_from: Option<u64>) -> Result<Option<SuccessorSnapshot>> {
     let Some(id) = db::get_var(conn, VAR_SUCCESSOR).await? else { return Ok(None) };
     let gaps = db::all_successor_gaps(conn).await?;
     let deeds = db::all_deeds_in(conn, Registry::Successor).await?;
     let commits = db::all_commits(conn).await?;
-    let migration_list = match db::get_var(conn, VAR_MIGRATION_LIST).await?.as_deref() {
+    let list_var = db::get_var(conn, VAR_MIGRATION_LIST).await?;
+    let migration_list = match list_var.as_deref() {
         Some("built" | "imported") => Some(db::migration_list(conn).await?),
         _ => None,
+    };
+    let pre_cutoff = list_var.is_none() && db::get_var(conn, VAR_PRE_CUTOFF).await?.is_some();
+    let lifetimes = if pre_cutoff { export_lifetimes(conn).await? } else { Vec::new() };
+    let events = match events_from {
+        Some(from) => db::successor_events_from(conn, from)
+            .await?
+            .into_iter()
+            .map(|e| ExportSuccessorEvent { block_hash: hex32(&e.block_hash), seq: e.seq, blue_score: e.blue_score, undo: e.undo })
+            .collect(),
+        None => Vec::new(),
     };
     Ok(Some(SuccessorSnapshot {
         registry_covenant_id: id,
@@ -128,7 +174,27 @@ pub(super) async fn export(conn: &mut PgConnection) -> Result<Option<SuccessorSn
                 .map(|l| ExportLeaf { name: l.name.clone(), owner_type: l.owner_type as u8, owner: hex32(&l.owner) })
                 .collect()
         }),
+        pre_cutoff,
+        lifetimes,
+        events,
     }))
+}
+
+async fn export_lifetimes(conn: &mut PgConnection) -> Result<Vec<ExportLifetime>> {
+    let mut out = Vec::new();
+    for (key, row) in db::all_deeds(conn).await? {
+        let held = matches!(row.owner_type.and_then(OwnerType::from_byte), Some(OwnerType::CovenantId | OwnerType::ScriptHash));
+        if row.kind != RowKind::Active || !held {
+            continue;
+        }
+        let owners = lifetime(conn, &key)
+            .await?
+            .iter()
+            .map(|r| ExportOwner { owner_type: r.owner_type as u8, owner: hex32(&r.owner), txid: hex32(&r.txid) })
+            .collect();
+        out.push(ExportLifetime { key: hex32(&key), owners });
+    }
+    Ok(out)
 }
 
 /// Nothing here is trusted. The successor's self-test proves the gaps, deeds and commits, and
@@ -160,7 +226,28 @@ pub(super) async fn import(conn: &mut PgConnection, section: &SuccessorSnapshot,
     if let Some(list) = &section.migration_list {
         import_list(conn, list).await?;
     }
+    import_pre_cutoff(conn, section).await?;
     db::set_var(conn, VAR_SUCCESSOR, s.covenant_id_hex()).await?;
+    Ok(())
+}
+
+async fn import_pre_cutoff(conn: &mut PgConnection, section: &SuccessorSnapshot) -> Result<()> {
+    if section.pre_cutoff {
+        ensure!(section.migration_list.is_none(), "the snapshot is below the cutoff but carries a migration list");
+        db::set_var(conn, VAR_PRE_CUTOFF, "1").await?;
+    }
+    for l in &section.lifetimes {
+        let owners = l
+            .owners
+            .iter()
+            .map(|o| Ok(db::StoredOwner { owner_type: o.owner_type, owner: unhex32(&o.owner)?, txid: unhex32(&o.txid)? }))
+            .collect::<Result<Vec<_>>>()
+            .context("a lifetime in the snapshot")?;
+        db::write_stored_lifetime(conn, &unhex32(&l.key)?, &owners).await?;
+    }
+    for e in &section.events {
+        db::append_successor_event(conn, &unhex32(&e.block_hash)?, e.seq, e.blue_score, &e.undo).await?;
+    }
     Ok(())
 }
 

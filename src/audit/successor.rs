@@ -48,11 +48,15 @@ async fn drop_refuted_commits(pass: &mut Pass<'_>, verdict: &mut SuccessorVerdic
     }
     pass.gate().await?;
     let mut conn = pass.app.backends.db.acquire().await?;
+    let mut dropped = Vec::new();
     for c in db::all_commits(&mut conn).await? {
-        if refuted.contains(&format!("commit:{}:{}", hex32(&c.txid), c.idx)) && db::delete_commit_if_matches(&mut conn, &c).await? {
+        let id = format!("commit:{}:{}", hex32(&c.txid), c.idx);
+        if refuted.contains(&id) && db::delete_commit_if_matches(&mut conn, &c).await? {
             verdict.commits_dropped += 1;
+            dropped.push(id);
         }
     }
+    verdict.failing.retain(|f| !dropped.contains(f));
     Ok(())
 }
 

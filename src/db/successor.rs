@@ -227,3 +227,73 @@ pub async fn prune_successor_events_below(conn: &mut PgConnection, blue_score: u
         .await?
         .rows_affected())
 }
+
+/// One owner of a predecessor name's current lifetime, as a snapshot carried it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredOwner {
+    pub owner_type: u8,
+    pub owner: [u8; 32],
+    pub txid: [u8; 32],
+}
+
+pub async fn stored_lifetime(conn: &mut PgConnection, key: &[u8; 32]) -> Result<Vec<StoredOwner>> {
+    let rows = sqlx::query("SELECT owner_type, owner, txid FROM predecessor_lifetimes WHERE key = $1 ORDER BY seq")
+        .bind(key.as_slice())
+        .fetch_all(conn)
+        .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(StoredOwner {
+                owner_type: u8::try_from(r.try_get::<i16, _>("owner_type")?)?,
+                owner: r.try_get::<Vec<u8>, _>("owner")?.try_into().map_err(|_| anyhow::anyhow!("a stored owner is not 32 bytes"))?,
+                txid: r.try_get::<Vec<u8>, _>("txid")?.try_into().map_err(|_| anyhow::anyhow!("a stored txid is not 32 bytes"))?,
+            })
+        })
+        .collect()
+}
+
+pub async fn write_stored_lifetime(conn: &mut PgConnection, key: &[u8; 32], owners: &[StoredOwner]) -> Result<()> {
+    sqlx::query("DELETE FROM predecessor_lifetimes WHERE key = $1").bind(key.as_slice()).execute(&mut *conn).await?;
+    for (seq, o) in owners.iter().enumerate() {
+        sqlx::query("INSERT INTO predecessor_lifetimes (key, seq, owner_type, owner, txid) VALUES ($1, $2, $3, $4, $5)")
+            .bind(key.as_slice())
+            .bind(i32::try_from(seq)?)
+            .bind(i16::from(o.owner_type))
+            .bind(o.owner.as_slice())
+            .bind(o.txid.as_slice())
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// A raw successor journal entry, for the snapshot's resume section.
+#[derive(Debug, Clone)]
+pub struct SuccessorEventRow {
+    pub block_hash: [u8; 32],
+    pub seq: i32,
+    pub blue_score: u64,
+    pub undo: String,
+}
+
+pub async fn successor_events_from(conn: &mut PgConnection, blue_score: u64) -> Result<Vec<SuccessorEventRow>> {
+    let rows = sqlx::query(
+        "SELECT block_hash, seq, blue_score, undo FROM successor_events WHERE blue_score >= $1 ORDER BY blue_score, block_hash, seq",
+    )
+    .bind(i64::try_from(blue_score)?)
+    .fetch_all(conn)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(SuccessorEventRow {
+                block_hash: r
+                    .try_get::<Vec<u8>, _>("block_hash")?
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("a block hash is not 32 bytes"))?,
+                seq: r.try_get("seq")?,
+                blue_score: u64::try_from(r.try_get::<i64, _>("blue_score")?)?,
+                undo: r.try_get("undo")?,
+            })
+        })
+        .collect()
+}

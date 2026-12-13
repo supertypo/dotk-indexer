@@ -682,6 +682,7 @@ fn successor_health(s: &Successor) -> SuccessorHealth {
         current: sw.is_some_and(|o| o.switched),
         refusal: sw.and_then(|o| o.refusal.as_ref().map(ToString::to_string)),
         root_mismatch: sw.is_some_and(|o| o.root_mismatch),
+        sellers_hash: hex32(&s.sellers_hash),
         list_root: list.map(|(r, _)| hex32(&r)),
         list_count: list.map(|(_, c)| c),
         chain_root: top.map(|t| hex32(&t.root)),
@@ -717,7 +718,7 @@ pub(super) async fn get_address_commits(
     let Some(s) = &app.deployment.successor else {
         return Err(err(ErrorCode::NotFound, "this indexer follows no successor registry"));
     };
-    if !s.status.read().expect("status lock").verdict.as_ref().is_some_and(|v| v.failing.is_empty()) {
+    if s.status.read().expect("status lock").verdict.as_ref().is_none_or(|v| v.failing.iter().any(|f| f.starts_with("commit:"))) {
         return Err(unproven());
     }
     let mut funder_spk = vec![0u8, 0u8];
