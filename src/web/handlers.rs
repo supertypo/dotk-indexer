@@ -290,10 +290,13 @@ type Occupancy = (Option<DeedOut>, Option<GapOut>, Option<NeighborGaps>);
 
 /// The stored gaps carry the migration fields, which no deed key derives.
 async fn successor_key_neighborhood(app: &App, s: &Successor, key: [u8; 32]) -> Result<Response, ApiError> {
+    let proven_at = match s.status.read().expect("status lock").verdict.as_ref() {
+        Some(v) if v.proven => Some(v.finished_ms),
+        _ => return Err(unproven()),
+    };
     let mut conn = acquire(&app.backends, "a key lookup").await?;
     let n = db::successor_neighborhood(&mut conn, &key).await.map_err(|e| internal("reading a key neighborhood", e))?;
     let (deed, covering, neighbors) = successor_occupancy(app, s, &key, &n)?;
-    let proven_at = s.status.read().expect("status lock").verdict.as_ref().map(|v| v.finished_ms);
     let row = n.at.as_ref();
     Ok(axum::Json(KeyResponse {
         key: hex32(&key),

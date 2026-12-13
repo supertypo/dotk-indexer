@@ -1,11 +1,10 @@
 //! Heals a confirmed deviation of the successor's gaps and deeds from the UTXOs the node holds.
 //!
 //! An address commits to a row's whole state, so a UTXO of the successor at that address proves
-//! the state and gives its outpoint. A deed's owner is in no other row, so a deed that no UTXO
-//! proves is dropped. If its key is still registered, the partition then misses that key and
-//! withholds the registry until the stream rewrites the deed from its next spend. A gap is rebuilt from the few states that its `lo`, the
-//! deeds and the other gaps allow, and dropped only when a live gap covers its `lo`, because no
-//! spend can then name it.
+//! the state and gives its outpoint. A deed that no UTXO proves is dropped only when a live gap
+//! covers its key, because an empty answer from the node proves nothing. A gap is rebuilt from
+//! the few states that its `lo`, the deeds and the other gaps allow, and dropped only when a live
+//! gap covers its `lo`, because no spend can then name it.
 
 use std::collections::HashSet;
 
@@ -19,15 +18,16 @@ use super::successor::{Probed, address, bound, deed_id, gap_id, utxos};
 use crate::chain::UtxoHit;
 use crate::convert::hex32;
 use crate::db::{self, SuccessorGap};
-use crate::model::Registry;
+use crate::model::{DeedRow, Registry};
 use crate::successor::{Successor, SuccessorRepair};
 
 pub(super) async fn repair(pass: &mut Pass<'_>, s: &Successor, probed: &Probed) -> Result<SuccessorRepair> {
     let mut out = SuccessorRepair::default();
     let failing: HashSet<&str> = probed.verdict.failing.iter().map(String::as_str).collect();
-    let dropped = repair_deeds(pass, s, probed, &failing, &mut out).await?;
-    let keys: Vec<[u8; 32]> = probed.deeds.iter().map(|(k, _)| *k).filter(|k| !dropped.contains(k)).collect();
-    repair_gaps(pass, s, probed, &failing, &keys, &mut out).await?;
+    let unproven = repair_deeds(pass, s, probed, &failing, &mut out).await?;
+    let keys: Vec<[u8; 32]> = probed.deeds.iter().map(|(k, _)| *k).filter(|k| !unproven.iter().any(|(u, _)| u == k)).collect();
+    let live = repair_gaps(pass, s, probed, &failing, &keys, &mut out).await?;
+    drop_covered_deeds(pass, &unproven, &live, &mut out).await?;
     Ok(out)
 }
 
@@ -39,19 +39,19 @@ fn only(hits: Option<&Vec<UtxoHit>>) -> Option<&UtxoHit> {
     }
 }
 
-/// Returns the keys whose rows it dropped.
+/// Rewrites the outpoints that one UTXO proves, and returns the rows that no UTXO proves.
 async fn repair_deeds(
     pass: &mut Pass<'_>,
     s: &Successor,
     probed: &Probed,
     failing: &HashSet<&str>,
     out: &mut SuccessorRepair,
-) -> Result<HashSet<[u8; 32]>> {
+) -> Result<Vec<([u8; 32], DeedRow)>> {
     let app = pass.app;
-    let mut dropped = HashSet::new();
+    let mut unproven = Vec::new();
     let targets: Vec<_> = probed.deeds.iter().filter(|(k, _)| failing.contains(deed_id(k).as_str())).collect();
     if targets.is_empty() {
-        return Ok(dropped);
+        return Ok(unproven);
     }
     pass.gate().await?;
     let mut conn = app.backends.db.acquire().await?;
@@ -69,19 +69,37 @@ async fn repair_deeds(
                 landed
             }
             (false, None) => {
-                let landed = db::delete_deed_if_matches_in(&mut conn, Registry::Successor, key, row).await?;
-                if landed {
-                    out.deeds_dropped += 1;
-                    dropped.insert(*key);
-                }
-                landed
+                unproven.push((*key, row.clone()));
+                continue;
             }
         };
         if !landed {
             log::info!("successor repair: deed {} changed under the audit, so sparing it", hex32(key));
         }
     }
-    Ok(dropped)
+    Ok(unproven)
+}
+
+async fn drop_covered_deeds(
+    pass: &mut Pass<'_>,
+    unproven: &[([u8; 32], DeedRow)],
+    live: &[GapState],
+    out: &mut SuccessorRepair,
+) -> Result<()> {
+    let covered: Vec<_> = unproven.iter().filter(|(k, _)| live.iter().any(|g| g.contains(k))).collect();
+    if covered.is_empty() {
+        return Ok(());
+    }
+    pass.gate().await?;
+    let mut conn = pass.app.backends.db.acquire().await?;
+    for (key, row) in covered {
+        if db::delete_deed_if_matches_in(&mut conn, Registry::Successor, key, row).await? {
+            out.deeds_dropped += 1;
+        } else {
+            log::info!("successor repair: deed {} changed under the audit, so sparing it", hex32(key));
+        }
+    }
+    Ok(())
 }
 
 async fn repair_gaps(
@@ -91,14 +109,14 @@ async fn repair_gaps(
     failing: &HashSet<&str>,
     keys: &[[u8; 32]],
     out: &mut SuccessorRepair,
-) -> Result<()> {
-    let targets: Vec<&SuccessorGap> = probed.gaps.iter().filter(|g| failing.contains(gap_id(&g.state.lo).as_str())).collect();
-    if targets.is_empty() {
-        return Ok(());
-    }
-    let proven = rebuilds(pass, s, probed, &targets, keys).await?;
+) -> Result<Vec<GapState>> {
     let mut live: Vec<GapState> =
         probed.gaps.iter().filter(|g| !failing.contains(gap_id(&g.state.lo).as_str())).map(|g| g.state).collect();
+    let targets: Vec<&SuccessorGap> = probed.gaps.iter().filter(|g| failing.contains(gap_id(&g.state.lo).as_str())).collect();
+    if targets.is_empty() {
+        return Ok(live);
+    }
+    let proven = rebuilds(pass, s, probed, &targets, keys).await?;
     let mut rebuilt = HashSet::new();
     pass.gate().await?;
     let mut conn = pass.app.backends.db.acquire().await?;
@@ -117,7 +135,7 @@ async fn repair_gaps(
             out.gaps_dropped += 1;
         }
     }
-    Ok(())
+    Ok(live)
 }
 
 /// For each target, the one candidate state whose address holds exactly one successor UTXO.

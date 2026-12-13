@@ -56,6 +56,7 @@ pub(crate) async fn successor_pass(pass: &mut Pass<'_>, s: &Successor) -> Result
     }
     drop_refuted_commits(pass, &mut probed.verdict).await?;
     let repaired = if probed.verdict.failing.iter().any(|f| !f.starts_with("commit:")) {
+        s.status.write().expect("status lock").verdict = Some(SuccessorVerdict { proven: false, ..probed.verdict.clone() });
         repair(pass, s, &probed).await?
     } else {
         SuccessorRepair::default()

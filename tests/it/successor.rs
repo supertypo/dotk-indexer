@@ -819,22 +819,22 @@ async fn a_successor_pass_removes_a_registration_the_chain_never_made() {
     h.stop().await;
 }
 
-/// The owner of a deed is in no gap and no other row, so a refuted owner is withheld until the
+/// The owner of a deed is in no gap and no other row, so a refuted owner stays withheld until the
 /// stream rewrites the deed.
 #[tokio::test]
-async fn a_successor_pass_drops_a_refuted_owner_and_the_stream_restores_it() {
+async fn a_successor_pass_keeps_a_refuted_owner_withheld_until_the_stream_restores_it() {
     let (h, mut s) = proven_switch("succ_repair_owner").await;
     let alice = succ_deed(&h, "alice").await.unwrap();
+    let forged = dotk_indexer::model::DeedRow { owner: Some(OWNER_B), ..alice };
     {
         let mut conn = h.app.backends.db.acquire().await.unwrap();
-        let forged = dotk_indexer::model::DeedRow { owner: Some(OWNER_B), ..alice };
         db::upsert_deed_in(&mut conn, Registry::Successor, &dotk_core::key_of("alice"), &forged).await.unwrap();
     }
     h.selftest_now().await;
     let v = verdict(&h);
     assert!(!v.proven, "{v:?}");
-    assert_eq!(v.repaired.deeds_dropped, 1, "{v:?}");
-    assert!(succ_deed(&h, "alice").await.is_none(), "the refuted row is gone, never a default");
+    assert_eq!(v.repaired.deeds_dropped, 0, "no live gap covers the key, so nothing proves it free: {v:?}");
+    assert_eq!(succ_deed(&h, "alice").await.unwrap(), forged);
     let (status, _, _) = Web::new(&h).get_json("/v1/names/alice").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
@@ -844,6 +844,49 @@ async fn a_successor_pass_drops_a_refuted_owner_and_the_stream_restores_it() {
     let (status, _, v) = Web::new(&h).get_json("/v1/names/alice").await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["owner"], faster_hex::hex_string(&OWNER_B));
+    h.stop().await;
+}
+
+/// A node that answers nothing proves nothing, so the repair deletes no row.
+#[tokio::test]
+async fn a_successor_pass_deletes_nothing_when_the_node_answers_empty() {
+    let (h, s) = proven_switch("succ_repair_empty").await;
+    let alice = succ_deed(&h, "alice").await.unwrap();
+    h.sim.set_answer_empty(true);
+    h.selftest_now().await;
+    let v = verdict(&h);
+    assert!(!v.proven, "{v:?}");
+    assert_eq!((v.repaired.deeds_dropped, v.repaired.gaps_dropped), (0, 0), "{v:?}");
+    assert_eq!(succ_deed(&h, "alice").await.unwrap(), alice);
+    assert_eq!(succ_gaps(&h).await, tracked_gaps(&s));
+    let (status, _, _) = Web::new(&h).get_json("/v1/names/alice/key").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    h.sim.set_answer_empty(false);
+    h.selftest_now().await;
+    assert!(verdict(&h).proven, "{:?}", verdict(&h));
+    h.stop().await;
+}
+
+/// A pass that errors after a repair write leaves the successor withheld, never under the proof
+/// of an earlier pass.
+#[tokio::test]
+async fn a_successor_pass_that_errors_mid_repair_leaves_the_successor_withheld() {
+    let (h, _s) = proven_switch("succ_repair_error").await;
+    let before = h.sim.utxo_calls();
+    h.selftest_now().await;
+    let clean = h.sim.utxo_calls() - before;
+    let alice = succ_deed(&h, "alice").await.unwrap();
+    {
+        let mut conn = h.app.backends.db.acquire().await.unwrap();
+        let stale = dotk_indexer::model::DeedRow { outpoint_txid: Some([0x77; 32]), ..alice };
+        db::upsert_deed_in(&mut conn, Registry::Successor, &dotk_core::key_of("alice"), &stale).await.unwrap();
+    }
+    // The two extra confirming probes succeed, and the probe after the rewrite fails.
+    h.sim.fail_utxos_after(h.sim.utxo_calls() + clean + 2);
+    h.selftest_now().await;
+    assert!(!verdict(&h).proven, "{:?}", verdict(&h));
+    let (status, _, _) = Web::new(&h).get_json("/v1/names/alice").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     h.stop().await;
 }
 
