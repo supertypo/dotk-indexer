@@ -5,7 +5,7 @@ use sqlx::{PgConnection, Row};
 
 use super::key32;
 use crate::convert::{sql_i32, sql_i64, sql_u8, sql_u32, sql_u64};
-use crate::model::CardRow;
+use crate::model::{CardRow, Registry};
 
 fn card_from_pg(r: &sqlx::postgres::PgRow) -> Result<CardRow> {
     let spender_type: i16 = r.try_get("spender_type")?;
@@ -115,8 +115,17 @@ pub async fn mark_card_if_matches(
 }
 
 pub async fn live_card_by_key(conn: &mut PgConnection, key: &[u8; 32]) -> Result<Option<CardHit>> {
+    live_card_by_key_in(conn, Registry::Predecessor, key).await
+}
+
+fn card_hit_in(reg: Registry) -> String {
+    CARD_HIT.replacen("JOIN deeds", &format!("JOIN {}", reg.deeds_table()), 1)
+}
+
+pub async fn live_card_by_key_in(conn: &mut PgConnection, reg: Registry, key: &[u8; 32]) -> Result<Option<CardHit>> {
+    let card_hit = card_hit_in(reg);
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "{CARD_HIT} WHERE c.key = $1 AND c.idx = 1 AND c.swept_at IS NULL AND d.kind = 0 AND d.outpoint_txid = c.txid"
+        "{card_hit} WHERE c.key = $1 AND c.idx = 1 AND c.swept_at IS NULL AND d.kind = 0 AND d.outpoint_txid = c.txid"
     )))
     .bind(key.as_slice())
     .fetch_optional(conn)
@@ -125,8 +134,13 @@ pub async fn live_card_by_key(conn: &mut PgConnection, key: &[u8; 32]) -> Result
 }
 
 pub async fn live_cards_by_owner(conn: &mut PgConnection, owner_type: u8, owner: &[u8; 32]) -> Result<Vec<CardHit>> {
+    live_cards_by_owner_in(conn, Registry::Predecessor, owner_type, owner).await
+}
+
+pub async fn live_cards_by_owner_in(conn: &mut PgConnection, reg: Registry, owner_type: u8, owner: &[u8; 32]) -> Result<Vec<CardHit>> {
+    let card_hit = card_hit_in(reg);
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "{CARD_HIT} WHERE d.kind = 0 AND d.owner_type = $1 AND d.owner = $2 AND d.outpoint_txid = c.txid AND c.idx = 1 \
+        "{card_hit} WHERE d.kind = 0 AND d.owner_type = $1 AND d.owner = $2 AND d.outpoint_txid = c.txid AND c.idx = 1 \
          AND c.swept_at IS NULL ORDER BY d.name"
     )))
     .bind(i16::from(owner_type))

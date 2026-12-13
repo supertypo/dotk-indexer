@@ -255,6 +255,14 @@ pub async fn run_pass(app: &App) -> Outcome {
     }
 }
 
+fn log_successor(v: &crate::successor::SuccessorVerdict) {
+    if v.proven {
+        log::info!("successor self-test PASSED: {} gaps, {} deeds, {} commits", v.gaps_checked, v.deeds_checked, v.commits_checked);
+    } else {
+        log::error!("successor self-test FAILED: {:?}, partition: {:?}", v.failing, v.partition);
+    }
+}
+
 fn log_verdict(report: &SelfTestReport) {
     if report.proven {
         // Gaps are rows + 1, so the surplus over deeds + 1 counts owner-unknown rows.
@@ -527,7 +535,23 @@ async fn selftest_on_one_node(app: &App) -> Result<(SelfTestReport, Option<Snaps
             true
         }
     };
-    app.verdict.owe_followup(owed || cards_failed);
+    let successor_failed = match &app.deployment.successor {
+        Some(s) => match super::successor::successor_pass(&mut pass, s).await {
+            Ok(v) => {
+                log_successor(&v);
+                let owed = !v.proven;
+                s.status.write().expect("status lock").verdict = Some(v);
+                owed
+            }
+            Err(e) if e.is::<ShuttingDown>() || e.is::<FellBehind>() => return Err(e),
+            Err(e) => {
+                log::warn!("successor self-test errored (previous verdict kept): {e:#}");
+                true
+            }
+        },
+        None => false,
+    };
+    app.verdict.owe_followup(owed || cards_failed || successor_failed);
     Ok((report, publishable))
 }
 

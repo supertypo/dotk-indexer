@@ -4,6 +4,7 @@ mod gate;
 mod probe;
 mod repair;
 mod selftest;
+mod successor;
 
 pub use gate::{NameLookup, Withheld, look_up_name};
 pub(crate) use probe::probe_addresses;

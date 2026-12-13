@@ -659,6 +659,7 @@ pub(crate) fn snapshot_at(
         deeds,
         cards: vec![],
         events,
+        successor: None,
     }
 }
 

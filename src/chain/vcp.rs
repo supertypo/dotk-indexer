@@ -25,6 +25,10 @@ const UNRESUMABLE_AFTER: Duration = Duration::from_mins(1);
 
 pub async fn run(app: Arc<App>, start: [u8; 32]) -> Result<()> {
     app.refresh_counts().await;
+    if let Some(s) = &app.deployment.successor {
+        let mut conn = app.backends.db.acquire().await?;
+        db::set_var(&mut conn, crate::snapshot::VAR_SUCCESSOR, s.covenant_id_hex()).await?;
+    }
     let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<VccResponse>(1);
     let fetcher = tokio::spawn(fetch_loop(app.clone(), start, batch_tx));
 
@@ -209,6 +213,9 @@ pub async fn process_response(app: &App, res: &VccResponse) -> Result<()> {
         return Ok(());
     }
     for removed in &res.removed {
+        if app.deployment.successor.is_some() {
+            outcome.undone_events += crate::successor::undo_block(&mut tx, removed).await?;
+        }
         outcome.undone_events += events::undo_block(&mut tx, removed).await?;
     }
     for block in &res.added {
@@ -216,6 +223,9 @@ pub async fn process_response(app: &App, res: &VccResponse) -> Result<()> {
         if stale > 0 {
             log::warn!("dropped {stale} imported journal entries for block {}", hex32(&block.hash));
             outcome.needs_selftest = true;
+        }
+        if let Some(s) = &app.deployment.successor {
+            crate::successor::before_block(&mut tx, s, block).await?;
         }
         let out = events::apply_block(
             &mut tx,
@@ -227,6 +237,9 @@ pub async fn process_response(app: &App, res: &VccResponse) -> Result<()> {
         .await?;
         outcome.applied_events += out.events;
         outcome.needs_selftest |= out.needs_selftest;
+        if let Some(s) = &app.deployment.successor {
+            outcome.applied_events += crate::successor::after_block(&mut tx, s, block).await?;
+        }
     }
     db::set_var(&mut tx, db::VAR_VCP_CHECKPOINT, &last_hex).await?;
     tx.commit().await?;
@@ -258,6 +271,7 @@ async fn after_commit(app: &App, res: &VccResponse, first: &ChainBlock, last: &C
         }
     }
     publish_last_block(app, last).await;
+    crate::successor::refresh(app).await;
     if outcome.applied_events + outcome.undone_events > 0 || app.caches.counts_stale.load(Ordering::Relaxed) {
         app.refresh_counts().await;
     }
@@ -298,7 +312,7 @@ async fn publish_last_block(app: &App, last: &ChainBlock) {
 
 async fn prune_below(app: &App, watermark: u64) -> Result<()> {
     let mut conn = app.backends.db.acquire().await?;
-    let pruned = db::prune_events_below(&mut conn, watermark).await?;
+    let pruned = db::prune_events_below(&mut conn, watermark).await? + db::prune_successor_events_below(&mut conn, watermark).await?;
     if pruned > 0 {
         log::debug!("pruned {pruned} journal rows below blue score {watermark}");
     }

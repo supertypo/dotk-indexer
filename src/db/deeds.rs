@@ -4,7 +4,7 @@ use sqlx::{FromRow, PgConnection, Row};
 
 use super::{DeedStateSql, begin_repeatable_read, key32, opt_key32};
 use crate::convert::{sql_i32, sql_i64};
-use crate::model::{DeedRow, RowKind};
+use crate::model::{DeedRow, Registry, RowKind};
 
 fn deed_from_pg(r: &sqlx::postgres::PgRow) -> Result<([u8; 32], DeedRow)> {
     let key: Vec<u8> = r.try_get("key")?;
@@ -13,7 +13,12 @@ fn deed_from_pg(r: &sqlx::postgres::PgRow) -> Result<([u8; 32], DeedRow)> {
 }
 
 pub async fn get_deed(conn: &mut PgConnection, key: &[u8; 32]) -> Result<Option<DeedRow>> {
-    let row = sqlx::query("SELECT * FROM deeds WHERE key = $1").bind(key.as_slice()).fetch_optional(conn).await?;
+    get_deed_in(conn, Registry::Predecessor, key).await
+}
+
+pub async fn get_deed_in(conn: &mut PgConnection, reg: Registry, key: &[u8; 32]) -> Result<Option<DeedRow>> {
+    let sql = format!("SELECT * FROM {} WHERE key = $1", reg.deeds_table());
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(key.as_slice()).fetch_optional(conn).await?;
     row.map(|r| deed_from_pg(&r).map(|(_, d)| d)).transpose()
 }
 
@@ -22,8 +27,13 @@ const INSERT_DEED: &str =
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
 
 pub async fn upsert_deed(conn: &mut PgConnection, key: &[u8; 32], row: &DeedRow) -> Result<()> {
+    upsert_deed_in(conn, Registry::Predecessor, key, row).await
+}
+
+pub async fn upsert_deed_in(conn: &mut PgConnection, reg: Registry, key: &[u8; 32], row: &DeedRow) -> Result<()> {
+    let insert = INSERT_DEED.replacen("deeds", reg.deeds_table(), 1);
     let sql = format!(
-        "{INSERT_DEED} ON CONFLICT (key) DO UPDATE SET kind = $2, name = $3, owner_type = $4, owner = $5, claim = $6,
+        "{insert} ON CONFLICT (key) DO UPDATE SET kind = $2, name = $3, owner_type = $4, owner = $5, claim = $6,
          outpoint_txid = $7, outpoint_index = $8, value = $9, accepted_daa = $10"
     );
     bind_deed(sql, key, row)?.execute(conn).await?;
@@ -31,7 +41,12 @@ pub async fn upsert_deed(conn: &mut PgConnection, key: &[u8; 32], row: &DeedRow)
 }
 
 pub async fn delete_deed(conn: &mut PgConnection, key: &[u8; 32]) -> Result<()> {
-    sqlx::query("DELETE FROM deeds WHERE key = $1").bind(key.as_slice()).execute(conn).await?;
+    delete_deed_in(conn, Registry::Predecessor, key).await
+}
+
+pub async fn delete_deed_in(conn: &mut PgConnection, reg: Registry, key: &[u8; 32]) -> Result<()> {
+    let sql = format!("DELETE FROM {} WHERE key = $1", reg.deeds_table());
+    sqlx::query(sqlx::AssertSqlSafe(sql)).bind(key.as_slice()).execute(conn).await?;
     Ok(())
 }
 
@@ -106,7 +121,12 @@ pub async fn insert_deed_if_absent(conn: &mut PgConnection, key: &[u8; 32], row:
 }
 
 pub async fn all_deeds(conn: &mut PgConnection) -> Result<Vec<([u8; 32], DeedRow)>> {
-    let rows = sqlx::query("SELECT * FROM deeds ORDER BY key").fetch_all(conn).await?;
+    all_deeds_in(conn, Registry::Predecessor).await
+}
+
+pub async fn all_deeds_in(conn: &mut PgConnection, reg: Registry) -> Result<Vec<([u8; 32], DeedRow)>> {
+    let sql = format!("SELECT * FROM {} ORDER BY key", reg.deeds_table());
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).fetch_all(conn).await?;
     rows.iter().map(deed_from_pg).collect()
 }
 
@@ -139,7 +159,12 @@ pub async fn adjacent_rows(conn: &mut PgConnection, key: &[u8; 32]) -> Result<Ad
 /// `deeds_name` is not unique, because a unique index turns chain-accepted corruption into a failed batch that stalls
 /// the follow loop. The self-test repairs such rows instead.
 pub async fn deed_by_name(conn: &mut PgConnection, name: &str) -> Result<Option<([u8; 32], DeedRow)>> {
-    let row = sqlx::query("SELECT * FROM deeds WHERE kind = 0 AND name = $1").bind(name).fetch_optional(conn).await?;
+    deed_by_name_in(conn, Registry::Predecessor, name).await
+}
+
+pub async fn deed_by_name_in(conn: &mut PgConnection, reg: Registry, name: &str) -> Result<Option<([u8; 32], DeedRow)>> {
+    let sql = format!("SELECT * FROM {} WHERE kind = 0 AND name = $1", reg.deeds_table());
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(name).fetch_optional(conn).await?;
     row.map(|r| deed_from_pg(&r)).transpose()
 }
 
@@ -188,7 +213,12 @@ pub struct ScriptOwnedCandidate {
 }
 
 pub async fn deeds_by_owner(conn: &mut PgConnection, owner_type: u8, owner: &[u8; 32]) -> Result<Vec<String>> {
-    Ok(sqlx::query_scalar::<_, String>("SELECT name FROM deeds WHERE kind = 0 AND owner_type = $1 AND owner = $2 ORDER BY name")
+    deeds_by_owner_in(conn, Registry::Predecessor, owner_type, owner).await
+}
+
+pub async fn deeds_by_owner_in(conn: &mut PgConnection, reg: Registry, owner_type: u8, owner: &[u8; 32]) -> Result<Vec<String>> {
+    let sql = format!("SELECT name FROM {} WHERE kind = 0 AND owner_type = $1 AND owner = $2 ORDER BY name", reg.deeds_table());
+    Ok(sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
         .bind(i16::from(owner_type))
         .bind(owner.as_slice())
         .fetch_all(conn)

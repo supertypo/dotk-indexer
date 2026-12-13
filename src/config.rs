@@ -113,6 +113,14 @@ fn parse_journal_retention(s: &str) -> Result<u64, String> {
 #[expect(clippy::doc_markdown, reason = "the doc comments are the --help text, and backticks print literally")]
 #[command(name = "dotk-indexer", version = VERSION, about = "dotk.name: indexer, self-proving registry API, evictor")]
 pub struct CliArgs {
+    /// The manifest of the successor registry, which replaces this deployment's registry at the
+    /// switchover. Without it, the indexer follows the built-in registry alone.
+    #[arg(long, env = "DOTK_SUCCESSOR_MANIFEST", help_heading = "Successor")]
+    pub successor_manifest: Option<PathBuf>,
+    /// A JSON array of hex P2SH owners whose names the migration list returns to their sellers:
+    /// the proven listing escrows and the exception list.
+    #[arg(long, env = "DOTK_MIGRATION_SELLERS", requires = "successor_manifest", help_heading = "Successor")]
+    pub migration_sellers: Option<PathBuf>,
     /// Kaspa network. Selects which built-in deployment to serve.
     #[arg(short, long, default_value = "mainnet", value_parser = crate::genesis::NETWORKS, help_heading = "Connection")]
     pub network: String,

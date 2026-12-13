@@ -2,11 +2,11 @@ use dotk_core::cards::CardState;
 use dotk_core::names;
 use dotk_core::registry::Entry;
 use dotk_core::state::{DeedState, GapState, OwnerType, Status};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 /// A `deeds` row without its key, so it also serves as the journal's `prev` image.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeedRow {
     pub kind: RowKind,
     pub name: Option<String>,
@@ -23,7 +23,7 @@ pub struct DeedRow {
     pub accepted_daa: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(i16)]
 pub enum RowKind {
     Active = 0,
@@ -136,6 +136,8 @@ pub enum HistoryOp {
     Evict = 4,
     Discover = 5,
     Sweep = 6,
+    /// A name of the migration list entering the successor registry.
+    Migrate = 7,
 }
 
 impl TryFrom<i16> for HistoryOp {
@@ -150,6 +152,7 @@ impl TryFrom<i16> for HistoryOp {
             4 => Ok(Self::Evict),
             5 => Ok(Self::Discover),
             6 => Ok(Self::Sweep),
+            7 => Ok(Self::Migrate),
             _ => Err(v),
         }
     }
@@ -191,10 +194,42 @@ impl CardChange {
     }
 }
 
+/// The registry an event belongs to. The successor registry replaces the predecessor at the
+/// switchover, and a name's history spans both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(i16)]
+pub enum Registry {
+    Predecessor = 0,
+    Successor = 1,
+}
+
+impl Registry {
+    /// The table that holds the registry's deeds. Both share one row layout.
+    pub fn deeds_table(self) -> &'static str {
+        match self {
+            Self::Predecessor => "deeds",
+            Self::Successor => "successor_deeds",
+        }
+    }
+}
+
+impl TryFrom<i16> for Registry {
+    type Error = i16;
+
+    fn try_from(v: i16) -> Result<Self, i16> {
+        match v {
+            0 => Ok(Self::Predecessor),
+            1 => Ok(Self::Successor),
+            _ => Err(v),
+        }
+    }
+}
+
 /// `state` is the deed after the event, `None` after a release or an evict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryRow {
     pub key: [u8; 32],
+    pub registry: Registry,
     pub op: HistoryOp,
     pub seq: i32,
     pub blue_score: u64,

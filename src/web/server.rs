@@ -23,8 +23,8 @@ use super::dto::{
 };
 use super::error::{ErrorCode, ErrorResponse};
 use super::handlers::{
-    self, get_address, get_genesis, get_health, get_history, get_key, get_key_by_name, get_key_history, get_keyspace, get_name,
-    get_owner, get_snapshot, get_spender_cards,
+    self, get_address, get_address_commits, get_genesis, get_health, get_history, get_key, get_key_by_name, get_key_history,
+    get_keyspace, get_name, get_owner, get_snapshot, get_spender_cards,
 };
 use super::middleware::{cache_control_default_mw, cache_control_mw, cors_layer, request_timeout_mw, tagged_json};
 use super::pages::{DOCS_CSP, DOCS_PAGE, font_routes, fonts_path, html, logo, logo_path, script_path, status_page, status_script};
@@ -60,6 +60,7 @@ pub(super) const HEALTH_TAG: &str = "health";
         handlers::get_name,
         handlers::get_owner,
         handlers::get_address,
+        handlers::get_address_commits,
         handlers::get_spender_cards,
         handlers::get_key,
         handlers::get_key_by_name,
@@ -149,6 +150,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route(&format!("{api}/keyspace"), get(get_keyspace))
         .route(&format!("{api}/owners/{{owner_type}}/{{owner}}"), get(get_owner))
         .route(&format!("{api}/addresses/{{address}}"), get(get_address))
+        .route(&format!("{api}/addresses/{{address}}/commits"), get(get_address_commits))
         .route(&format!("{api}/spenders/{{spender_type}}/{{spender}}/cards"), get(get_spender_cards))
         .route(&format!("{api}/snapshot"), get(get_snapshot))
         .route(&format!("{api}/genesis"), get(get_genesis))

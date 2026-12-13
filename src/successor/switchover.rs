@@ -1,0 +1,133 @@
+//! The switchover rule. Reads move to the successor once the chain is past `OPEN_DAA`, the top
+//! gap holds a root over a list that has fully migrated, and that root is the root of the list
+//! that this indexer built itself.
+
+use anyhow::Result;
+use dotk_core::state::ZERO32;
+use dotk_core::v2::{GapState, merkle};
+use sqlx::PgConnection;
+
+use super::Successor;
+use super::apply::VAR_MIGRATION_LIST;
+use crate::app::App;
+use crate::convert::hex32;
+use crate::db;
+
+/// What the rule reads. `list` is the root and the length of this indexer's own list, or why it
+/// holds none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Facts {
+    pub daa: u64,
+    pub top: Option<GapState>,
+    pub list: Result<([u8; 32], u64), String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    BeforeOpen { daa: u64, open_daa: u64 },
+    NoTopGap,
+    NoRoot,
+    EmptyList,
+    Incomplete { next: u64, count: u64 },
+    NoList(String),
+    RootMismatch { chain_root: [u8; 32], chain_count: u64, own_root: [u8; 32], own_count: u64 },
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforeOpen { daa, open_daa } => write!(f, "the chain is at DAA score {daa}, before the opening at {open_daa}"),
+            Self::NoTopGap => f.write_str("the successor's top gap is not indexed"),
+            Self::NoRoot => f.write_str("the top gap holds no root"),
+            Self::EmptyList => f.write_str("the top gap holds a root over no leaves"),
+            Self::Incomplete { next, count } => write!(f, "the migration is at leaf {next} of {count}"),
+            Self::NoList(why) => write!(f, "this indexer holds no migration list: {why}"),
+            Self::RootMismatch { chain_root, chain_count, own_root, own_count } => write!(
+                f,
+                "the root on chain, {} over {chain_count} leaves, is not the root of this indexer's list, {} over {own_count}",
+                hex32(chain_root),
+                hex32(own_root)
+            ),
+        }
+    }
+}
+
+/// The rule itself, pure so a test pins every refusal.
+pub fn rule(open_daa: u64, facts: &Facts) -> Result<(), Refusal> {
+    if facts.daa < open_daa {
+        return Err(Refusal::BeforeOpen { daa: facts.daa, open_daa });
+    }
+    let top = facts.top.ok_or(Refusal::NoTopGap)?;
+    if top.root == ZERO32 {
+        return Err(Refusal::NoRoot);
+    }
+    if top.count == 0 {
+        return Err(Refusal::EmptyList);
+    }
+    if top.next != top.count {
+        return Err(Refusal::Incomplete { next: top.next, count: top.count });
+    }
+    mismatch(&top, &facts.list)
+}
+
+fn mismatch(top: &GapState, list: &Result<([u8; 32], u64), String>) -> Result<(), Refusal> {
+    let (own_root, own_count) = list.clone().map_err(Refusal::NoList)?;
+    if (own_root, own_count) != (top.root, top.count) {
+        return Err(Refusal::RootMismatch { chain_root: top.root, chain_count: top.count, own_root, own_count });
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Switchover {
+    pub switched: bool,
+    pub refusal: Option<Refusal>,
+    /// Set as soon as a root on chain differs from this indexer's list, during the review too.
+    pub root_mismatch: bool,
+    pub facts: Facts,
+}
+
+pub async fn evaluate(conn: &mut PgConnection, s: &Successor, daa: u64) -> Result<Switchover> {
+    let top = db::top_successor_gap(conn).await?.map(|g| g.state);
+    let list = match db::get_var(conn, VAR_MIGRATION_LIST).await?.as_deref() {
+        None => Err("the chain has not reached the cutoff".to_string()),
+        Some("built" | "imported") => {
+            let leaves = db::migration_list(conn).await?;
+            merkle::root(&leaves).map(|root| (root, leaves.len() as u64))
+        }
+        Some(why) => Err(why.to_string()),
+    };
+    let facts = Facts { daa, top, list };
+    let verdict = rule(s.genesis.params.open_daa, &facts);
+    let root_mismatch =
+        top.filter(|t| t.root != ZERO32).is_some_and(|t| matches!(mismatch(&t, &facts.list), Err(Refusal::RootMismatch { .. })));
+    Ok(Switchover { switched: verdict.is_ok(), refusal: verdict.err(), root_mismatch, facts })
+}
+
+/// Evaluates against the last committed block and publishes the result. The status keeps the
+/// previous result when the database cannot answer.
+pub async fn refresh(app: &App) {
+    let Some(s) = &app.deployment.successor else { return };
+    let daa = app.progress.last_block_daa_score.load(std::sync::atomic::Ordering::Relaxed);
+    let result = async {
+        let mut conn = app.backends.db.acquire().await?;
+        evaluate(&mut conn, s, daa).await
+    }
+    .await;
+    match result {
+        Ok(next) => {
+            let mut status = s.status.write().expect("status lock");
+            let was = status.switchover.as_ref().map(|o| (o.switched, o.root_mismatch));
+            if was != Some((next.switched, next.root_mismatch)) {
+                match (&next.refusal, next.switched) {
+                    (_, true) => log::info!("switchover: reads move to the successor registry {}", s.covenant_id_hex()),
+                    (Some(r), false) if next.root_mismatch => log::error!("switchover refused: {r}"),
+                    (Some(r), false) => log::info!("the predecessor registry stays current: {r}"),
+                    (None, false) => {}
+                }
+            }
+            status.switchover = Some(next);
+        }
+        Err(e) => log::warn!("evaluating the switchover failed (previous result kept): {e:#}"),
+    }
+}

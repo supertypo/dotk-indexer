@@ -26,12 +26,21 @@ pub async fn run(args: CliArgs, genesis: GenesisFile, genesis_raw: Bytes) -> Res
         log::warn!("--rpc-url resolver: the public resolver network is often overloaded");
     }
     let watch = check_manifest(&args, &genesis)?;
-    let derived = Derived { watch, prefix, net_bps: dotk_core::fees::net_bps(&args.network)? };
+    let derived = Derived { watch, prefix, net_bps: dotk_core::fees::net_bps(&args.network)?, successor: None }
+        .with_successor(&args, &genesis)?;
     let (listener, kaspad, pool) = connect(&args).await?;
     // Also rejects a manifest whose params and bytecode disagree about the devfund, which
     // leaves the pipeline silently deaf.
     let ident = identity::of(&genesis, &derived.watch).context("deployment manifest")?;
-    let boot = Boot { args: &args, genesis: &genesis, kaspad: kaspad.as_ref(), pool: &pool, ident: &ident, net_bps: derived.net_bps };
+    let boot = Boot {
+        args: &args,
+        genesis: &genesis,
+        kaspad: kaspad.as_ref(),
+        pool: &pool,
+        ident: &ident,
+        net_bps: derived.net_bps,
+        successor: derived.successor.as_ref(),
+    };
     let start = bootstrap(&boot).await?;
     let mut conn = pool.acquire().await.context("acquiring a postgres connection")?;
     db::rotate_history_epoch(&mut conn).await.context("writing a new history epoch")?;
@@ -93,6 +102,7 @@ struct Boot<'a> {
     pool: &'a PgPool,
     ident: &'a Identity,
     net_bps: u64,
+    successor: Option<&'a crate::successor::Successor>,
 }
 
 struct Start {
@@ -181,7 +191,7 @@ async fn load_body(boot: &Boot<'_>, source: &snapshot::Bootstrap) -> Result<Opti
 }
 
 async fn import_body(boot: &Boot<'_>, source: &snapshot::Bootstrap, snapshot: &snapshot::Snapshot) -> Result<([u8; 32], Option<u64>)> {
-    let imported = snapshot::import(boot.pool, snapshot, boot.genesis).await.map_err(|e| match source {
+    let imported = snapshot::import_with(boot.pool, snapshot, boot.genesis, boot.successor).await.map_err(|e| match source {
         snapshot::Bootstrap::Fetch { url, .. } => e.context(format!("importing {url}")),
         _ => e.context(format!("importing {}", boot.args.snapshot_file.display())),
     })?;

@@ -47,6 +47,11 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cards: Vec<ExportCard>,
     pub events: Vec<ExportEvent>,
+    /// The successor registry, when this indexer follows one. The fields above describe the
+    /// predecessor, the registry that this deployment's manifest names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub successor: Option<super::successor::SuccessorSnapshot>,
 }
 
 /// Binary fields are hex.

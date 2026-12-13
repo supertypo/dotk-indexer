@@ -11,7 +11,7 @@ use sqlx::PgConnection;
 use crate::chain::{AcceptedTx, ChainBlock};
 use crate::convert::hex32;
 use crate::db::{self, GapImage};
-use crate::model::{CardChange, CardMark, CardRow, DeedRow, GapRow, HistoryOp, HistoryRow, RowKind};
+use crate::model::{CardChange, CardMark, CardRow, DeedRow, GapRow, HistoryOp, HistoryRow, Registry, RowKind};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ApplyOutcome {
@@ -429,6 +429,7 @@ fn history_row(
 ) -> HistoryRow {
     HistoryRow {
         key,
+        registry: Registry::Predecessor,
         op,
         card,
         seq,

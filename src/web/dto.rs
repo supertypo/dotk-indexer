@@ -337,6 +337,7 @@ pub(super) enum HistoryOpOut {
     Evict,
     Discover,
     Sweep,
+    Migrate,
 }
 
 impl From<HistoryOp> for HistoryOpOut {
@@ -349,6 +350,7 @@ impl From<HistoryOp> for HistoryOpOut {
             HistoryOp::Evict => Self::Evict,
             HistoryOp::Discover => Self::Discover,
             HistoryOp::Sweep => Self::Sweep,
+            HistoryOp::Migrate => Self::Migrate,
         }
     }
 }
@@ -426,13 +428,21 @@ pub(super) struct HistoryEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     payload: Option<String>,
+    /// The covenant id of the registry that the entry happened in. A name's history runs from
+    /// the predecessor registry into its successor.
+    registry: String,
 }
 
 impl HistoryEntry {
-    pub(super) fn new(stored: &db::StoredHistory, with_payload: bool) -> Self {
+    pub(super) fn new(stored: &db::StoredHistory, with_payload: bool, deployment: &Deployment) -> Self {
         let row = &stored.row;
         let state = row.state.as_ref();
+        let registry = match (row.registry, &deployment.successor) {
+            (crate::model::Registry::Successor, Some(s)) => s.covenant_id_hex().to_string(),
+            _ => deployment.genesis.registry_covenant_id.clone(),
+        };
         Self {
+            registry,
             history_seq: stored.id,
             key: hex32(&row.key),
             op: row.op.into(),
@@ -787,6 +797,72 @@ pub(super) struct HealthResponse {
     /// The network the manifest was deployed on. With `registryCovenantId`, it identifies the
     /// registry.
     pub(super) network: String,
+    /// The successor registry and the switchover, when this indexer follows one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub(super) successor: Option<SuccessorHealth>,
+}
+
+/// The switchover rule as this indexer last evaluated it.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SuccessorHealth {
+    pub(super) registry_covenant_id: String,
+    /// Whether reads have moved to the successor.
+    pub(super) current: bool,
+    /// Why the predecessor stays current. Absent after the switchover.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub(super) refusal: Option<String>,
+    /// The root on chain differs from the root of this indexer's own list. The indexer then
+    /// never switches, and `/health` answers 503.
+    pub(super) root_mismatch: bool,
+    /// The root and the leaf count of this indexer's own migration list, hex and decimal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub(super) list_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub(super) list_count: Option<u64>,
+    /// The top gap's `root`, `count` and `next`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub(super) chain_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub(super) chain_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub(super) chain_next: Option<u64>,
+    /// Whether the successor's last self-test proved its gaps, deeds and commits. `null` before one.
+    #[schema(required = true)]
+    pub(super) proven: Option<bool>,
+}
+
+/// A live commit of the successor registry.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CommitOut {
+    pub(super) txid: String,
+    pub(super) index: u32,
+    pub(super) commitment: String,
+    /// Versioned, `0x0000 ‖ script`, as the commit's payload carries it.
+    pub(super) funder_spk: String,
+    pub(super) value: u64,
+    /// DAA score of the accepting chain block.
+    pub(super) accepted_daa: u64,
+    /// The first DAA score at which a register can spend it: `acceptedDaa + T_COMMIT`.
+    pub(super) matures_daa: u64,
+}
+
+/// The live commits that an address funded, oldest first.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CommitsResponse {
+    pub(super) address: String,
+    pub(super) commits: Vec<CommitOut>,
+    /// The successor registry, which every commit here names.
+    pub(super) registry_covenant_id: String,
 }
 
 // A hand-written mirror of `dotk_core::watch::GenesisFile`, which knows nothing of OpenAPI. A test

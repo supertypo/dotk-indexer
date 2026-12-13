@@ -11,4 +11,5 @@ pub mod identity;
 pub mod model;
 pub mod service;
 pub mod snapshot;
+pub mod successor;
 pub mod web;
