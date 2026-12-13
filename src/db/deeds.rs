@@ -75,7 +75,11 @@ fn bind_deed(sql: String, key: &[u8; 32], row: &DeedRow) -> Result<sqlx::query::
 }
 
 pub async fn delete_deed_if_matches(conn: &mut PgConnection, key: &[u8; 32], expected: &DeedRow) -> Result<bool> {
-    let sql = format!("DELETE FROM deeds WHERE {MATCHES_IMAGE}");
+    delete_deed_if_matches_in(conn, Registry::Predecessor, key, expected).await
+}
+
+pub async fn delete_deed_if_matches_in(conn: &mut PgConnection, reg: Registry, key: &[u8; 32], expected: &DeedRow) -> Result<bool> {
+    let sql = format!("DELETE FROM {} WHERE {MATCHES_IMAGE}", reg.deeds_table());
     Ok(bind_deed(sql, key, expected)?.execute(conn).await?.rows_affected() > 0)
 }
 
@@ -88,10 +92,22 @@ pub async fn update_deed_outpoint_if_matches(
     value: u64,
     accepted_daa: u64,
 ) -> Result<bool> {
+    update_deed_outpoint_if_matches_in(conn, Registry::Predecessor, key, expected, (txid, index, value, accepted_daa)).await
+}
+
+/// `seen` is the observed UTXO's txid, index, value and acceptance DAA.
+pub async fn update_deed_outpoint_if_matches_in(
+    conn: &mut PgConnection,
+    reg: Registry,
+    key: &[u8; 32],
+    expected: &DeedRow,
+    (txid, index, value, accepted_daa): (&[u8; 32], u32, u64, u64),
+) -> Result<bool> {
     let sql = format!(
-        "UPDATE deeds SET outpoint_txid = $11, outpoint_index = $12, value = $13,
+        "UPDATE {} SET outpoint_txid = $11, outpoint_index = $12, value = $13,
                           accepted_daa = CASE WHEN kind = 1 THEN $14 WHEN accepted_daa > $14 THEN NULL ELSE accepted_daa END
-         WHERE {MATCHES_IMAGE}"
+         WHERE {MATCHES_IMAGE}",
+        reg.deeds_table()
     );
     let res = bind_deed(sql, key, expected)?
         .bind(txid.to_vec())
@@ -237,9 +253,10 @@ pub struct RegistryCounts {
 
 /// Repeatable read, so the tuple is a state that existed and matches a `/snapshot`, or a client that watches
 /// `historySeq` never settles. One grouped scan, because `deeds` has no index on `kind`.
-pub async fn counts(conn: &mut PgConnection) -> Result<RegistryCounts> {
+pub async fn counts(conn: &mut PgConnection, reg: Registry) -> Result<RegistryCounts> {
     let mut tx = begin_repeatable_read(conn).await?;
-    let by_kind: Vec<(i16, i64)> = sqlx::query_as("SELECT kind, count(*) FROM deeds GROUP BY kind").fetch_all(&mut *tx).await?;
+    let sql = format!("SELECT kind, count(*) FROM {} GROUP BY kind", reg.deeds_table());
+    let by_kind: Vec<(i16, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(sql)).fetch_all(&mut *tx).await?;
     let history_seq: Option<i64> = sqlx::query_scalar("SELECT max(id) FROM history").fetch_one(&mut *tx).await?;
     tx.commit().await?;
     let of = |kind: RowKind| by_kind.iter().find(|(k, _)| *k == kind as i16).map_or(0, |(_, n)| *n);

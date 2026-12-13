@@ -9,14 +9,15 @@ mod successor;
 mod vars;
 
 pub use cards::{
-    CardHit, all_cards, cards_by_spender, delete_card, get_card, insert_card_if_absent, live_card_by_key, live_card_by_key_in,
-    live_cards_by_owner, live_cards_by_owner_in, mark_card_if_matches, purge_swept_cards_below, set_card_swept, unswept_cards,
-    update_card_value_if_matches,
+    CardHit, all_cards, cards_by_spender, cards_by_spender_in, delete_card, get_card, insert_card_if_absent, live_card_by_key,
+    live_card_by_key_in, live_cards_by_owner, live_cards_by_owner_in, mark_card_if_matches, purge_swept_cards_below, set_card_swept,
+    unswept_cards, update_card_value_if_matches,
 };
 pub use deeds::{
     RegistryCounts, adjacent_rows, all_deeds, all_deeds_in, counts, deed_by_name, deed_by_name_in, deeds_by_owner, deeds_by_owner_in,
-    delete_deed, delete_deed_if_matches, delete_deed_in, demote_deed_if_matches, get_deed, get_deed_in, insert_deed_if_absent,
-    ripe_pending, script_hash_owned_neighborhoods, update_deed_outpoint_if_matches, upsert_deed, upsert_deed_in,
+    delete_deed, delete_deed_if_matches, delete_deed_if_matches_in, delete_deed_in, demote_deed_if_matches, get_deed, get_deed_in,
+    insert_deed_if_absent, ripe_pending, script_hash_owned_neighborhoods, update_deed_outpoint_if_matches,
+    update_deed_outpoint_if_matches_in, upsert_deed, upsert_deed_in,
 };
 pub use gaps::{
     GAP_WIDTH_BUCKETS_PER_AVERAGE, all_gaps, delete_gap, delete_gap_if_matches, get_gap, keyspace_summary, upsert_gap,
@@ -32,10 +33,11 @@ pub use journal::{
     prune_events_below,
 };
 pub use successor::{
-    CommitRow, StoredOwner, SuccessorEventRow, SuccessorGap, all_commits, all_successor_gaps, append_successor_event,
-    commits_by_funder, delete_commit, delete_commit_if_matches, delete_migration_list, delete_successor_events_for_block,
-    delete_successor_gap, get_commit, get_successor_gap, migration_list, prune_successor_events_below, stored_lifetime,
-    successor_event_exists, successor_events_for_block_desc, successor_events_from, top_successor_gap, upsert_commit,
+    CommitRow, StoredOwner, SuccessorEventRow, SuccessorGap, SuccessorNeighborhood, all_commits, all_successor_gaps,
+    append_successor_event, commits_by_funder, delete_commit, delete_commit_if_matches, delete_migration_list,
+    delete_successor_events_for_block, delete_successor_gap, delete_successor_gap_if_matches, get_commit, get_successor_gap,
+    migration_list, prune_successor_events_below, replace_successor_gap_if_matches, stored_lifetime, successor_event_exists,
+    successor_events_for_block_desc, successor_events_from, successor_neighborhood, top_successor_gap, upsert_commit,
     upsert_successor_gap, write_migration_list, write_stored_lifetime,
 };
 pub use vars::{VAR_HISTORY_EPOCH, VAR_VCP_CHECKPOINT, get_var, get_var_for_update, has_checkpoint, rotate_history_epoch, set_var};

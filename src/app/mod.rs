@@ -6,6 +6,7 @@ use sqlx::PgPool;
 
 use crate::chain::Kaspad;
 use crate::config::CliArgs;
+use crate::model::Registry;
 
 mod backends;
 mod caches;
@@ -93,7 +94,8 @@ impl App {
     }
 
     pub async fn refresh_counts(&self) {
-        self.caches.refresh_counts(&self.backends.db).await;
+        let reg = if self.deployment.current_successor().is_some() { Registry::Successor } else { Registry::Predecessor };
+        self.caches.refresh_counts(&self.backends.db, reg).await;
     }
 
     pub fn now_ms() -> u64 {

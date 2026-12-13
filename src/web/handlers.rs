@@ -110,13 +110,16 @@ async fn successor_name(app: &App, s: &Successor, conn: &mut sqlx::PgConnection,
     .into_response())
 }
 
-/// An endpoint that reads only the predecessor's tables withholds its answer after the
-/// switchover, so it never serves a registry that is no longer current.
-fn predecessor_only(app: &App) -> Result<(), ApiError> {
+/// The successor once reads have moved to it, and only while its last self-test proved it.
+fn proven_successor(app: &App) -> Result<Option<&Successor>, ApiError> {
     match app.deployment.current_successor() {
-        Some(_) => Err(err(ErrorCode::NotReady, "this endpoint serves the predecessor registry, and the successor is now current")),
-        None => Ok(()),
+        Some(s) if !s.proven() => Err(unproven()),
+        other => Ok(other),
     }
+}
+
+fn registry_of(successor: Option<&Successor>) -> Registry {
+    if successor.is_some() { Registry::Successor } else { Registry::Predecessor }
 }
 
 fn unproven() -> ApiError {
@@ -191,9 +194,9 @@ pub(super) async fn get_spender_cards(
         .ok_or_else(|| err(ErrorCode::InvalidOwnerType, "a spender scheme is 0, 133 or 134, in decimal and unpadded"))?;
     let spender =
         path_key(&raw_spender).ok_or_else(|| err(ErrorCode::InvalidKey, "a spender payload is 64 lowercase hex characters"))?;
-    ready(&app.verdict).await.and_then(|()| predecessor_only(&app))?;
+    let reg = ready(&app.verdict).await.and_then(|()| proven_successor(&app).map(registry_of))?;
     let mut conn = acquire(&app.backends, "a spender lookup").await?;
-    let mut hits = db::cards_by_spender(&mut conn, spender_type as u8, &spender, after, i64::from(limit) + 1)
+    let mut hits = db::cards_by_spender_in(&mut conn, reg, spender_type as u8, &spender, after, i64::from(limit) + 1)
         .await
         .map_err(|e| internal("listing a spender's cards", e))?;
     let page = usize::try_from(limit).unwrap_or(usize::MAX);
@@ -276,6 +279,60 @@ pub(super) async fn get_address(
     owner_names(&app, owner_type, owner).await
 }
 
+async fn key_lookup(app: &App, key: [u8; 32]) -> Result<Response, ApiError> {
+    match proven_successor(app)? {
+        Some(s) => successor_key_neighborhood(app, s, key).await,
+        None => key_neighborhood(app, key).await,
+    }
+}
+
+type Occupancy = (Option<DeedOut>, Option<GapOut>, Option<NeighborGaps>);
+
+/// The stored gaps carry the migration fields, which no deed key derives.
+async fn successor_key_neighborhood(app: &App, s: &Successor, key: [u8; 32]) -> Result<Response, ApiError> {
+    let mut conn = acquire(&app.backends, "a key lookup").await?;
+    let n = db::successor_neighborhood(&mut conn, &key).await.map_err(|e| internal("reading a key neighborhood", e))?;
+    let (deed, covering, neighbors) = successor_occupancy(app, s, &key, &n)?;
+    let proven_at = s.status.read().expect("status lock").verdict.as_ref().map(|v| v.finished_ms);
+    let row = n.at.as_ref();
+    Ok(axum::Json(KeyResponse {
+        key: hex32(&key),
+        kind: row.map_or(KeyKindOut::Free, |r| r.kind.into()),
+        name: row.and_then(|r| r.name.clone()),
+        deed,
+        covering,
+        neighbors,
+        registry_covenant_id: s.covenant_id_hex().to_string(),
+        proven: true,
+        proven_at,
+    })
+    .into_response())
+}
+
+/// A key whose gaps the table does not hold is withheld, because nothing derives them.
+fn successor_occupancy(app: &App, s: &Successor, key: &[u8; 32], n: &db::SuccessorNeighborhood) -> Result<Occupancy, ApiError> {
+    let below = n.below.map(|g| g.state);
+    let Some(row) = &n.at else {
+        let covering = below.filter(|g| g.contains(key));
+        if covering.is_none() && *key != dotk_core::registry::KEY_MIN && *key != dotk_core::registry::KEY_MAX {
+            return Err(unproven());
+        }
+        return Ok((None, covering.map(GapOut::from), None));
+    };
+    let (Some(pred), Some(succ)) = (below.filter(|g| g.hi == *key), n.from.map(|g| g.state)) else {
+        return Err(unproven());
+    };
+    let deed = row
+        .deed_state(*key)
+        .map(|state| {
+            dotk_core::address::deed_address(&s.templates.deed, app.deployment.prefix, &state)
+                .map(|a| DeedOut::at(a.to_string(), state, row))
+        })
+        .transpose()
+        .map_err(|e| internal("deriving the deed address for a key", e))?;
+    Ok((deed, None, Some(NeighborGaps { predecessor: GapOut::from(pred), successor: GapOut::from(succ) })))
+}
+
 async fn key_neighborhood(app: &App, key: [u8; 32]) -> Result<Response, ApiError> {
     let mut conn = acquire(&app.backends, "a key lookup").await?;
     let n = db::adjacent_rows(&mut conn, &key).await.map_err(|e| internal("reading a key neighborhood", e))?;
@@ -335,8 +392,7 @@ pub(super) async fn get_key(
     checked(query)?;
     let key = path_key(&raw).ok_or_else(|| err(ErrorCode::InvalidKey, "a name key is 64 lowercase hex characters"))?;
     ready(&app.verdict).await?;
-    predecessor_only(&app)?;
-    key_neighborhood(&app, key).await
+    key_lookup(&app, key).await
 }
 
 #[utoipa::path(
@@ -361,8 +417,7 @@ pub(super) async fn get_key_by_name(
     checked(query)?;
     let name = valid_name(&raw)?;
     ready(&app.verdict).await?;
-    predecessor_only(&app)?;
-    key_neighborhood(&app, dotk_core::names::key_of(&name)).await
+    key_lookup(&app, dotk_core::names::key_of(&name)).await
 }
 
 const HISTORY_LIMIT_DEFAULT: u32 = 5;
@@ -483,22 +538,28 @@ pub(super) async fn get_keyspace(
 ) -> Result<Response, ApiError> {
     checked(query)?;
     ready(&app.verdict).await?;
-    predecessor_only(&app)?;
+    let reg = registry_of(proven_successor(&app)?);
+    let memo = match reg {
+        Registry::Predecessor => &app.caches.keyspace,
+        Registry::Successor => &app.caches.successor_keyspace,
+    };
     let ttl = app.deployment.args.cache_ttl;
-    let (body, age) = app
-        .caches
-        .keyspace
-        .get(ttl, app.deployment.args.web_build_timeout, build_keyspace(app.clone()))
+    let (body, age) = memo
+        .get(ttl, app.deployment.args.web_build_timeout, build_keyspace(app.clone(), reg))
         .await
         .map_err(|e| internal("building /keyspace", e))?;
     Ok(cached(tagged_json(&body), live_cache_policy(ttl, age)))
 }
 
-async fn build_keyspace(app: Arc<App>) -> anyhow::Result<Tagged> {
+async fn build_keyspace(app: Arc<App>, reg: Registry) -> anyhow::Result<Tagged> {
     // Read before the counts, so the counts are at least as new as the label.
     let last_block = app.verdict.health.read().await.last_block.as_ref().map(BlockRef::from);
     let mut conn = app.backends.web_db.acquire().await.context("acquiring a connection")?;
-    let summary = db::keyspace_summary(&mut conn, app.deployment.args.web_build_timeout).await.context("summarizing the keyspace")?;
+    let successor = app.deployment.successor.as_ref().filter(|_| reg == Registry::Successor);
+    let cutoff = successor.map_or(0, |s| s.genesis.params.cutoff_daa);
+    let summary = db::keyspace_summary(&mut conn, app.deployment.args.web_build_timeout, reg, cutoff)
+        .await
+        .context("summarizing the keyspace")?;
     let kind_column = |kind: RowKind| summary.keys_by_prefix.iter().map(|b| b[kind as usize]).collect::<Vec<_>>();
     let (active, pending, owner_unknown) =
         (kind_column(RowKind::Active), kind_column(RowKind::Pending), kind_column(RowKind::OwnerUnknown));
@@ -509,7 +570,8 @@ async fn build_keyspace(app: Arc<App>) -> anyhow::Result<Tagged> {
         gaps: summary.gaps,
     };
     let body = KeyspaceResponse {
-        registry_covenant_id: app.deployment.registry_covenant_id(),
+        registry_covenant_id: successor
+            .map_or_else(|| app.deployment.genesis.registry_covenant_id.clone(), |s| s.covenant_id_hex().to_string()),
         totals,
         keys_by_prefix: KeysByPrefix { active, pending, owner_unknown },
         gaps_by_width: GapsByWidth {

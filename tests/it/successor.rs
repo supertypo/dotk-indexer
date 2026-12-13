@@ -272,7 +272,11 @@ const NAMES: [(&str, [u8; 32]); 2] = [("alice", OWNER_A), ("bob", OWNER_B)];
 
 /// The predecessor holds alice and bob, and the chain has crossed the cutoff.
 async fn past_cutoff(name: &str) -> (Harness, World) {
-    let (h, mut w) = standard_boot(name, args()).await;
+    past_cutoff_with(name, args()).await
+}
+
+async fn past_cutoff_with(name: &str, args: CliArgs) -> (Harness, World) {
+    let (h, mut w) = standard_boot(name, args).await;
     for (n, o) in NAMES {
         let (s, a) = w.register(n, &o);
         h.sim.add_block(vec![s, a]);
@@ -357,8 +361,125 @@ async fn a_complete_migration_with_the_right_root_switches_and_serves_the_succes
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["registryCovenantId"], id());
     assert_eq!(v["owner"], faster_hex::hex_string(&OWNER_A));
-    let (status, _, _) = web.get_json("/v1/keyspace").await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "the predecessor's keyspace is no longer current");
+    h.stop().await;
+}
+
+/// Migrates both names and crosses the opening, so the successor is current and unproven.
+async fn switched(h: &Harness) -> Succ {
+    let list = leaves(&NAMES);
+    let (mut s, genesis) = Succ::genesis();
+    let root = s.set_root(merkle::root(&list).unwrap(), 2);
+    let mut block = vec![genesis, root];
+    block.extend(s.migrate_all(&list));
+    mine(h, block).await;
+    past_open(h).await;
+    assert!(switchover(h).switched, "{:?}", switchover(h));
+    s
+}
+
+fn gap_json(g: &GapState) -> serde_json::Value {
+    serde_json::json!({
+        "lo": hex32(&g.lo),
+        "hi": hex32(&g.hi),
+        "root": hex32(&g.root),
+        "count": g.count,
+        "next": g.next,
+    })
+}
+
+fn hex32(b: &[u8; 32]) -> String {
+    dotk_indexer::convert::hex32(b)
+}
+
+#[tokio::test]
+async fn after_the_switchover_keys_keyspace_and_spender_cards_serve_the_successor() {
+    let (h, _w) = past_cutoff("succ_keys").await;
+    let s = switched(&h).await;
+    let alice = dotk_core::key_of("alice");
+    let free = "zed";
+    let spender = format!("/v1/spenders/0/{}/cards", hex32(&OWNER_B));
+    let uris = [format!("/v1/keys/{}", hex32(&alice)), format!("/v1/names/{free}/key"), "/v1/keyspace".to_string(), spender.clone()];
+    let web = Web::new(&h);
+    for uri in &uris {
+        let (status, _, v) = web.get_json(uri).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri} withholds an unproven successor: {v}");
+    }
+
+    assert!(h.selftest_now().await.proven);
+    assert_eq!(health(&h).await.1["proven"], true);
+    let (status, _, v) = web.get_json(&uris[0]).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["registryCovenantId"], id());
+    assert_eq!((v["kind"].clone(), v["name"].clone(), v["proven"].clone()), ("active".into(), "alice".into(), true.into()), "{v}");
+    let (deed, ..) = *s.deeds.iter().find(|(d, ..)| d.key == alice).unwrap();
+    let addr = dotk_core::address::deed_address(&t().deed, kaspa_addresses::Prefix::Testnet, &deed).unwrap();
+    assert_eq!(v["deed"]["deedAddress"], addr.to_string());
+    let (pred, ..) = *s.gaps.iter().find(|(g, ..)| g.hi == alice).unwrap();
+    let (succ, ..) = *s.gaps.iter().find(|(g, ..)| g.lo == alice).unwrap();
+    assert_eq!(v["neighbours"]["predecessor"], gap_json(&pred), "{v}");
+    assert_eq!(v["neighbours"]["successor"], gap_json(&succ), "{v}");
+
+    let (status, _, v) = web.get_json(&uris[1]).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["kind"], "free");
+    assert_eq!(v["covering"], gap_json(&s.covering(&dotk_core::key_of(free)).0), "{v}");
+
+    let (status, _, v) = web.get_json("/v1/keyspace").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["registryCovenantId"], id());
+    assert_eq!((v["totals"]["active"].clone(), v["totals"]["gaps"].clone()), (2.into(), 3.into()), "{v}");
+
+    let (status, _, v) = web.get_json(&spender).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["registryCovenantId"], id());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn after_the_switchover_health_counts_the_successor() {
+    let (h, _w) = past_cutoff("succ_counts").await;
+    let list = leaves(&NAMES);
+    let (mut s, genesis) = Succ::genesis();
+    let root = s.set_root(merkle::root(&list).unwrap(), 2);
+    let mut block = vec![genesis, root];
+    block.extend(s.migrate_all(&list));
+    mine(&h, block).await;
+    mine(&h, vec![s.release("bob")]).await;
+    past_open(&h).await;
+    assert!(switchover(&h).switched);
+    h.wait_until("the successor's count", || async { Web::new(&h).get_json("/v1/health").await.2["active"] == 1 }).await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn after_the_switchover_the_gateway_resolves_in_the_successor() {
+    let mut a = args();
+    a.gateway_domain = "kaspa.name".into();
+    a.gateway_app_url = "https://dotk.example".into();
+    let (h, mut w) = standard_boot("succ_gateway", a).await;
+    for (n, o) in NAMES {
+        let (s, a) = w.register(n, &o);
+        h.sim.add_block(vec![s, a]);
+    }
+    let mut records = dotk_core::cards::Records::new();
+    records.insert("url".into(), dotk_core::cards::RecordValue::Text("https://old.example".into()));
+    h.sim.add_block(vec![w.transfer_with_card("alice", &OWNER_A, &records, &OWNER_A)]);
+    h.sim.advance_daa(manifest().0.params.cutoff_daa);
+    h.sim.add_block(vec![]);
+    h.wait_until("the migration list", || async { list_status(&h).await.is_some() }).await;
+    switched(&h).await;
+    let ask = |h: &Harness| {
+        let req = axum::http::Request::builder()
+            .uri("/")
+            .header(axum::http::header::HOST, "alice.kaspa.name")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let web = Web::new(h);
+        async move { web.send(req).await.status() }
+    };
+    assert_eq!(ask(&h).await, StatusCode::SERVICE_UNAVAILABLE, "an unproven successor is withheld");
+    assert!(h.selftest_now().await.proven);
+    assert_eq!(ask(&h).await, StatusCode::NOT_FOUND, "the predecessor's card no longer speaks for the name");
     h.stop().await;
 }
 

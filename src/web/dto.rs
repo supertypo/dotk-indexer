@@ -192,17 +192,21 @@ pub(super) struct DeedOut {
 
 impl DeedOut {
     pub(super) fn new(deployment: &Deployment, state: DeedState, row: &DeedRow) -> anyhow::Result<Self> {
+        Ok(Self::at(deployment.deed_address(&state)?.to_string(), state, row))
+    }
+
+    pub(super) fn at(deed_address: String, state: DeedState, row: &DeedRow) -> Self {
         let active = state.status == Status::Active;
-        Ok(Self {
+        Self {
             status: state.status.into(),
             owner_type: active.then_some(state.owner_type as u8),
             owner: active.then(|| hex32(&state.owner)),
-            deed_address: deployment.deed_address(&state)?.to_string(),
+            deed_address,
             claim: row.claim.map(|c| hex32(&c)),
             outpoint_txid: row.outpoint_txid.map(|t| hex32(&t)),
             outpoint_index: row.outpoint_index,
             accepted_daa: row.accepted_daa,
-        })
+        }
     }
 }
 
@@ -265,16 +269,36 @@ impl From<RowKind> for KeyKindOut {
 }
 
 /// One gap: the open interval `(lo, hi)` of unregistered keyspace, hex. Its P2SH address hashes
-/// from these two bounds.
+/// from these two bounds, and in a registry whose gaps carry the migration fields, from `root`,
+/// `count` and `next` after them.
 #[derive(Serialize, ToSchema)]
 pub(super) struct GapOut {
     lo: String,
     hi: String,
+    /// The migration root, hex. Present only where the registry's gaps carry it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    root: Option<String>,
+    /// The number of leaves in the migration list. Present with `root`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    count: Option<u64>,
+    /// The index of the next leaf to migrate, equal to `count` everywhere but the frontier.
+    /// Present with `root`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    next: Option<u64>,
 }
 
 impl From<GapState> for GapOut {
     fn from(g: GapState) -> Self {
-        Self { lo: hex32(&g.lo), hi: hex32(&g.hi) }
+        Self { lo: hex32(&g.lo), hi: hex32(&g.hi), root: None, count: None, next: None }
+    }
+}
+
+impl From<dotk_core::v2::GapState> for GapOut {
+    fn from(g: dotk_core::v2::GapState) -> Self {
+        Self { lo: hex32(&g.lo), hi: hex32(&g.hi), root: Some(hex32(&g.root)), count: Some(g.count), next: Some(g.next) }
     }
 }
 

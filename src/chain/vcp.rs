@@ -277,8 +277,10 @@ async fn after_commit(app: &App, res: &VccResponse, first: &ChainBlock, last: &C
         }
     }
     publish_last_block(app, last).await;
+    let was_current = app.deployment.current_successor().is_some();
     crate::successor::refresh(app).await;
-    if outcome.applied_events + outcome.undone_events > 0 || app.caches.counts_stale.load(Ordering::Relaxed) {
+    let switched = was_current != app.deployment.current_successor().is_some();
+    if switched || outcome.applied_events + outcome.undone_events > 0 || app.caches.counts_stale.load(Ordering::Relaxed) {
         app.refresh_counts().await;
     }
     app.progress.observe_caught_up();

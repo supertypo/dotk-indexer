@@ -211,6 +211,13 @@ impl Registry {
             Self::Successor => "successor_deeds",
         }
     }
+
+    pub fn gaps_table(self) -> &'static str {
+        match self {
+            Self::Predecessor => "gaps",
+            Self::Successor => "successor_gaps",
+        }
+    }
 }
 
 impl TryFrom<i16> for Registry {

@@ -8,6 +8,7 @@ use sqlx::{PgConnection, Row};
 
 use super::key32;
 use crate::convert::{sql_i32, sql_i64, sql_u8, sql_u32, sql_u64};
+use crate::model::{DeedRow, Registry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuccessorGap {
@@ -57,6 +58,73 @@ pub async fn top_successor_gap(conn: &mut PgConnection) -> Result<Option<Success
 pub async fn all_successor_gaps(conn: &mut PgConnection) -> Result<Vec<SuccessorGap>> {
     let rows = sqlx::query("SELECT * FROM successor_gaps ORDER BY lo").fetch_all(conn).await?;
     rows.iter().map(gap_from_pg).collect()
+}
+
+/// The successor rows that answer a key lookup: the deed at `key`, the gap with the greatest `lo`
+/// below it, and the gap that starts at it.
+#[derive(Debug)]
+pub struct SuccessorNeighborhood {
+    pub at: Option<DeedRow>,
+    pub below: Option<SuccessorGap>,
+    pub from: Option<SuccessorGap>,
+}
+
+/// Repeatable read, so the deed and its gaps come from one committed state.
+pub async fn successor_neighborhood(conn: &mut PgConnection, key: &[u8; 32]) -> Result<SuccessorNeighborhood> {
+    let mut tx = super::begin_repeatable_read(conn).await?;
+    let at = super::get_deed_in(&mut tx, Registry::Successor, key).await?;
+    let below = sqlx::query("SELECT * FROM successor_gaps WHERE lo < $1 ORDER BY lo DESC LIMIT 1")
+        .bind(key.as_slice())
+        .fetch_optional(&mut *tx)
+        .await?;
+    let from = sqlx::query("SELECT * FROM successor_gaps WHERE lo = $1").bind(key.as_slice()).fetch_optional(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(SuccessorNeighborhood {
+        at,
+        below: below.map(|r| gap_from_pg(&r)).transpose()?,
+        from: from.map(|r| gap_from_pg(&r)).transpose()?,
+    })
+}
+
+/// A repair write. It lands only while the row still holds the image the probe judged.
+pub async fn replace_successor_gap_if_matches(conn: &mut PgConnection, expected: &SuccessorGap, gap: &SuccessorGap) -> Result<bool> {
+    anyhow::ensure!(expected.state.lo == gap.state.lo, "a gap keeps its lo");
+    let res = sqlx::query(
+        "UPDATE successor_gaps SET hi = $8, root = $9, count = $10, next = $11, outpoint_txid = $12, outpoint_index = $13 \
+         WHERE lo = $1 AND hi = $2 AND root = $3 AND count = $4 AND next = $5 AND outpoint_txid = $6 AND outpoint_index = $7",
+    );
+    let res = bind_gap(res, expected)?
+        .bind(gap.state.hi.as_slice().to_vec())
+        .bind(gap.state.root.as_slice().to_vec())
+        .bind(sql_i64(gap.state.count)?)
+        .bind(sql_i64(gap.state.next)?)
+        .bind(gap.txid.as_slice().to_vec())
+        .bind(sql_i32(gap.index)?)
+        .execute(conn)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn delete_successor_gap_if_matches(conn: &mut PgConnection, expected: &SuccessorGap) -> Result<bool> {
+    let res = sqlx::query(
+        "DELETE FROM successor_gaps \
+         WHERE lo = $1 AND hi = $2 AND root = $3 AND count = $4 AND next = $5 AND outpoint_txid = $6 AND outpoint_index = $7",
+    );
+    Ok(bind_gap(res, expected)?.execute(conn).await?.rows_affected() > 0)
+}
+
+/// `$1`..`$7` bind the row's columns.
+fn bind_gap<'q>(
+    q: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
+    g: &SuccessorGap,
+) -> Result<sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>> {
+    Ok(q.bind(g.state.lo.to_vec())
+        .bind(g.state.hi.to_vec())
+        .bind(g.state.root.to_vec())
+        .bind(sql_i64(g.state.count)?)
+        .bind(sql_i64(g.state.next)?)
+        .bind(g.txid.to_vec())
+        .bind(sql_i32(g.index)?))
 }
 
 pub async fn upsert_successor_gap(conn: &mut PgConnection, gap: &SuccessorGap) -> Result<()> {

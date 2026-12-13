@@ -150,7 +150,6 @@ pub async fn live_cards_by_owner_in(conn: &mut PgConnection, reg: Registry, owne
     rows.iter().map(card_hit_from_pg).collect()
 }
 
-/// Live or not, so a wallet finds the cards it left behind.
 pub async fn cards_by_spender(
     conn: &mut PgConnection,
     spender_type: u8,
@@ -158,11 +157,25 @@ pub async fn cards_by_spender(
     after: Option<([u8; 32], u32)>,
     limit: i64,
 ) -> Result<Vec<CardHit>> {
+    cards_by_spender_in(conn, Registry::Predecessor, spender_type, spender, after, limit).await
+}
+
+/// Live or not, so a wallet finds the cards it left behind. `reg` decides which deeds a card
+/// is live against.
+pub async fn cards_by_spender_in(
+    conn: &mut PgConnection,
+    reg: Registry,
+    spender_type: u8,
+    spender: &[u8; 32],
+    after: Option<([u8; 32], u32)>,
+    limit: i64,
+) -> Result<Vec<CardHit>> {
+    let card_hit = card_hit_in(reg);
     // Two statements keep the cursor an index bound under a generic plan.
     let first =
-        format!("{CARD_HIT} WHERE c.spender_type = $1 AND c.spender = $2 AND c.swept_at IS NULL ORDER BY c.txid, c.idx LIMIT $3");
+        format!("{card_hit} WHERE c.spender_type = $1 AND c.spender = $2 AND c.swept_at IS NULL ORDER BY c.txid, c.idx LIMIT $3");
     let later = format!(
-        "{CARD_HIT} WHERE c.spender_type = $1 AND c.spender = $2 AND c.swept_at IS NULL AND (c.txid, c.idx) > ($4, $5) \
+        "{card_hit} WHERE c.spender_type = $1 AND c.spender = $2 AND c.swept_at IS NULL AND (c.txid, c.idx) > ($4, $5) \
          ORDER BY c.txid, c.idx LIMIT $3"
     );
     let query = sqlx::query(sqlx::AssertSqlSafe(if after.is_some() { later } else { first }))
