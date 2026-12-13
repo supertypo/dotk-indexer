@@ -17,7 +17,7 @@ use dotk_core::v2::{GenesisFile, Templates};
 
 pub use apply::{VAR_MIGRATION_LIST, VAR_PRE_CUTOFF, after_block, before_block, undo_block};
 pub use list::{ListError, build_list, lifetime};
-pub use selftest::{SuccessorVerdict, partition_fault};
+pub use selftest::{SuccessorRepair, SuccessorVerdict, partition_fault};
 pub use switchover::{Facts, Refusal, Switchover, evaluate, refresh, rule};
 
 use crate::app::Tagged;

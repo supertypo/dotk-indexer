@@ -16,6 +16,26 @@ pub struct SuccessorVerdict {
     /// Refuted commits the pass removed from the catalogue.
     pub commits_dropped: u64,
     pub partition: Option<String>,
+    pub repaired: SuccessorRepair,
+}
+
+/// What the pass healed from the chain after a deviation repeated on every attempt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SuccessorRepair {
+    /// Gap rows rewritten to the state and outpoint of the UTXO the node holds at their `lo`.
+    pub gaps_rebuilt: u64,
+    /// Gap rows whose `lo` lies inside a gap the node holds.
+    pub gaps_dropped: u64,
+    /// Deed rows whose outpoint and value were rewritten from the UTXO at their address.
+    pub deeds_rewritten: u64,
+    /// Deed rows whose state no UTXO holds.
+    pub deeds_dropped: u64,
+}
+
+impl SuccessorRepair {
+    pub fn any(&self) -> bool {
+        *self != Self::default()
+    }
 }
 
 /// `None` when the gaps and the sorted deed keys alternate from `KEY_MIN` to `KEY_MAX`, every

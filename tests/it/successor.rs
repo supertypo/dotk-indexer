@@ -727,3 +727,148 @@ async fn a_snapshot_taken_below_the_cutoff_still_builds_the_list() {
     ha.stop().await;
     hb.stop().await;
 }
+
+fn verdict(h: &Harness) -> dotk_indexer::successor::SuccessorVerdict {
+    h.app.deployment.successor.as_ref().unwrap().status.read().unwrap().verdict.clone().unwrap()
+}
+
+/// A switched indexer whose successor a pass proved.
+async fn proven_switch(name: &str) -> (Harness, Succ) {
+    let (h, _w) = past_cutoff(name).await;
+    let s = switched(&h).await;
+    h.selftest_now().await;
+    assert!(verdict(&h).proven, "{:?}", verdict(&h));
+    (h, s)
+}
+
+async fn succ_deed(h: &Harness, name: &str) -> Option<dotk_indexer::model::DeedRow> {
+    let mut conn = h.app.backends.db.acquire().await.unwrap();
+    db::get_deed_in(&mut conn, Registry::Successor, &dotk_core::key_of(name)).await.unwrap()
+}
+
+async fn succ_gaps(h: &Harness) -> Vec<db::SuccessorGap> {
+    let mut conn = h.app.backends.db.acquire().await.unwrap();
+    db::all_successor_gaps(&mut conn).await.unwrap()
+}
+
+fn tracked_gaps(s: &Succ) -> Vec<db::SuccessorGap> {
+    let mut v: Vec<db::SuccessorGap> =
+        s.gaps.iter().map(|(g, txid, index)| db::SuccessorGap { state: *g, txid: *txid, index: *index }).collect();
+    v.sort_by_key(|g| g.state.lo);
+    v
+}
+
+#[tokio::test]
+async fn a_successor_pass_rewrites_a_stale_outpoint_from_the_chain() {
+    let (h, s) = proven_switch("succ_repair_outpoint").await;
+    let alice = succ_deed(&h, "alice").await.unwrap();
+    let top = tracked_gaps(&s).into_iter().find(|g| g.state.hi == KEY_MAX).unwrap();
+    {
+        let mut conn = h.app.backends.db.acquire().await.unwrap();
+        let stale = dotk_indexer::model::DeedRow { outpoint_txid: Some([0x77; 32]), ..alice.clone() };
+        db::upsert_deed_in(&mut conn, Registry::Successor, &dotk_core::key_of("alice"), &stale).await.unwrap();
+        db::upsert_successor_gap(&mut conn, &db::SuccessorGap { txid: [0x78; 32], ..top }).await.unwrap();
+    }
+    h.selftest_now().await;
+    let v = verdict(&h);
+    assert!(v.proven, "{v:?}");
+    assert_eq!((v.repaired.deeds_rewritten, v.repaired.gaps_rebuilt), (1, 1), "{v:?}");
+    assert_eq!(succ_deed(&h, "alice").await.unwrap(), alice);
+    assert_eq!(succ_gaps(&h).await, tracked_gaps(&s));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_successor_pass_rebuilds_a_gap_whose_fields_drifted() {
+    let (h, s) = proven_switch("succ_repair_gap").await;
+    let lowest = tracked_gaps(&s)[0];
+    {
+        let mut conn = h.app.backends.db.acquire().await.unwrap();
+        let drifted = GapState { next: 0, ..lowest.state };
+        db::upsert_successor_gap(&mut conn, &db::SuccessorGap { state: drifted, ..lowest }).await.unwrap();
+    }
+    h.selftest_now().await;
+    let v = verdict(&h);
+    assert!(v.proven, "{v:?}");
+    assert_eq!(v.repaired.gaps_rebuilt, 1, "{v:?}");
+    assert_eq!(succ_gaps(&h).await, tracked_gaps(&s));
+    h.stop().await;
+}
+
+/// A deed and a split that the chain never held, as a bad import leaves them.
+#[tokio::test]
+async fn a_successor_pass_removes_a_registration_the_chain_never_made() {
+    let (h, s) = proven_switch("succ_repair_phantom").await;
+    let key = dotk_core::key_of("zed");
+    let (cover, txid, index) = s.covering(&key);
+    {
+        let mut conn = h.app.backends.db.acquire().await.unwrap();
+        let phantom = dotk_indexer::model::DeedRow::active("zed".into(), OwnerType::Pubkey as u8, OWNER_A, ([0x79; 32], 0), 1);
+        db::upsert_deed_in(&mut conn, Registry::Successor, &key, &phantom).await.unwrap();
+        db::upsert_successor_gap(&mut conn, &db::SuccessorGap { state: GapState { hi: key, ..cover }, txid, index }).await.unwrap();
+        db::upsert_successor_gap(&mut conn, &db::SuccessorGap { state: GapState { lo: key, ..cover }, txid: [0x79; 32], index: 2 })
+            .await
+            .unwrap();
+    }
+    h.selftest_now().await;
+    let v = verdict(&h);
+    assert!(v.proven, "{v:?}");
+    assert_eq!((v.repaired.deeds_dropped, v.repaired.gaps_rebuilt, v.repaired.gaps_dropped), (1, 1, 1), "{v:?}");
+    assert!(succ_deed(&h, "zed").await.is_none());
+    assert_eq!(succ_gaps(&h).await, tracked_gaps(&s));
+    h.stop().await;
+}
+
+/// The owner of a deed is in no gap and no other row, so a refuted owner is withheld until the
+/// stream rewrites the deed.
+#[tokio::test]
+async fn a_successor_pass_drops_a_refuted_owner_and_the_stream_restores_it() {
+    let (h, mut s) = proven_switch("succ_repair_owner").await;
+    let alice = succ_deed(&h, "alice").await.unwrap();
+    {
+        let mut conn = h.app.backends.db.acquire().await.unwrap();
+        let forged = dotk_indexer::model::DeedRow { owner: Some(OWNER_B), ..alice };
+        db::upsert_deed_in(&mut conn, Registry::Successor, &dotk_core::key_of("alice"), &forged).await.unwrap();
+    }
+    h.selftest_now().await;
+    let v = verdict(&h);
+    assert!(!v.proven, "{v:?}");
+    assert_eq!(v.repaired.deeds_dropped, 1, "{v:?}");
+    assert!(succ_deed(&h, "alice").await.is_none(), "the refuted row is gone, never a default");
+    let (status, _, _) = Web::new(&h).get_json("/v1/names/alice").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    mine(&h, vec![s.transfer("alice", &OWNER_B)]).await;
+    h.selftest_now().await;
+    assert!(verdict(&h).proven, "{:?}", verdict(&h));
+    let (status, _, v) = Web::new(&h).get_json("/v1/names/alice").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["owner"], faster_hex::hex_string(&OWNER_B));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_successor_repair_spares_a_row_the_stream_moved() {
+    let pool = fresh_pool("succ_repair_guard").await;
+    db::migrate(&pool).await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    let probed = db::SuccessorGap { state: t().genesis_gap(), txid: [1; 32], index: 0 };
+    let moved = db::SuccessorGap { txid: [2; 32], ..probed };
+    db::upsert_successor_gap(&mut conn, &moved).await.unwrap();
+    let rebuilt = db::SuccessorGap { txid: [3; 32], ..probed };
+    assert!(!db::replace_successor_gap_if_matches(&mut conn, &probed, &rebuilt).await.unwrap());
+    assert!(!db::delete_successor_gap_if_matches(&mut conn, &probed).await.unwrap());
+    assert_eq!(db::get_successor_gap(&mut conn, &probed.state.lo).await.unwrap(), Some(moved));
+    assert!(db::replace_successor_gap_if_matches(&mut conn, &moved, &rebuilt).await.unwrap());
+    assert!(db::delete_successor_gap_if_matches(&mut conn, &rebuilt).await.unwrap());
+
+    let key = [7u8; 32];
+    let row = dotk_indexer::model::DeedRow::active("alice".into(), 0, OWNER_A, ([0xaa; 32], 0), 1);
+    let other = dotk_indexer::model::DeedRow { owner: Some(OWNER_B), ..row.clone() };
+    db::upsert_deed_in(&mut conn, Registry::Successor, &key, &other).await.unwrap();
+    assert!(!db::delete_deed_if_matches_in(&mut conn, Registry::Successor, &key, &row).await.unwrap());
+    assert!(
+        !db::update_deed_outpoint_if_matches_in(&mut conn, Registry::Successor, &key, &row, (&[0xbb; 32], 0, 1, 1)).await.unwrap()
+    );
+    assert_eq!(db::get_deed_in(&mut conn, Registry::Successor, &key).await.unwrap(), Some(other));
+}
