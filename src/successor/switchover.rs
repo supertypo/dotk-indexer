@@ -118,6 +118,10 @@ pub async fn refresh(app: &App) {
         Ok(next) => {
             let mut status = s.status.write().expect("status lock");
             let was = status.switchover.as_ref().map(|o| (o.switched, o.root_mismatch));
+            if next.switched && was.is_none_or(|(switched, _)| !switched) {
+                // A pass from before the switchover proved a registry that nobody read.
+                status.verdict = None;
+            }
             if was != Some((next.switched, next.root_mismatch)) {
                 match (&next.refusal, next.switched) {
                     (_, true) => log::info!("switchover: reads move to the successor registry {}", s.covenant_id_hex()),
@@ -129,5 +133,35 @@ pub async fn refresh(app: &App) {
             status.switchover = Some(next);
         }
         Err(e) => log::warn!("evaluating the switchover failed (previous result kept): {e:#}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dotk_core::registry::{KEY_MAX, KEY_MIN};
+
+    const OPEN: u64 = 5000;
+    const ROOT: [u8; 32] = [7; 32];
+
+    fn facts(daa: u64, root: [u8; 32], count: u64, next: u64, own: Result<([u8; 32], u64), String>) -> Facts {
+        Facts { daa, top: Some(GapState { lo: KEY_MIN, hi: KEY_MAX, root, count, next }), list: own }
+    }
+
+    #[test]
+    fn every_condition_of_the_rule_refuses_on_its_own() {
+        assert_eq!(rule(OPEN, &facts(OPEN, ROOT, 3, 3, Ok((ROOT, 3)))), Ok(()));
+        assert_eq!(
+            rule(OPEN, &facts(OPEN - 1, ROOT, 3, 3, Ok((ROOT, 3)))),
+            Err(Refusal::BeforeOpen { daa: OPEN - 1, open_daa: OPEN })
+        );
+        assert_eq!(rule(OPEN, &Facts { daa: OPEN, top: None, list: Ok((ROOT, 3)) }), Err(Refusal::NoTopGap));
+        assert_eq!(rule(OPEN, &facts(OPEN, ZERO32, 0, 0, Ok((ROOT, 3)))), Err(Refusal::NoRoot));
+        assert_eq!(rule(OPEN, &facts(OPEN, ROOT, 0, 0, Ok((ROOT, 3)))), Err(Refusal::EmptyList));
+        assert_eq!(rule(OPEN, &facts(OPEN, ROOT, 3, 2, Ok((ROOT, 3)))), Err(Refusal::Incomplete { next: 2, count: 3 }));
+        assert_eq!(rule(OPEN, &facts(OPEN, ROOT, 3, 3, Err("none".into()))), Err(Refusal::NoList("none".into())));
+        let wrong = [8; 32];
+        assert!(matches!(rule(OPEN, &facts(OPEN, wrong, 3, 3, Ok((ROOT, 3)))), Err(Refusal::RootMismatch { .. })));
+        assert!(matches!(rule(OPEN, &facts(OPEN, ROOT, 4, 4, Ok((ROOT, 3)))), Err(Refusal::RootMismatch { .. })));
     }
 }

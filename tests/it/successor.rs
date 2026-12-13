@@ -1,0 +1,559 @@
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use axum::http::StatusCode;
+use dotk_core::registry::KEY_MAX;
+use dotk_core::state::{DeedState, OwnerType};
+use dotk_core::v2::commit::{CommitPayload, commitment, funder_hash, owner_spk};
+use dotk_core::v2::{CommitState, GapState, GenesisFile, Leaf, Templates, merkle};
+use dotk_indexer::config::CliArgs;
+use dotk_indexer::db;
+use dotk_indexer::model::{HistoryOp, Registry};
+use dotk_indexer::snapshot;
+use dotk_indexer::successor::Successor;
+
+use crate::common::sim::{SimOut, SimTx};
+use crate::common::*;
+
+fn manifest_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/it/fixtures/successor.json")
+}
+
+fn manifest() -> &'static (GenesisFile, Templates) {
+    static M: OnceLock<(GenesisFile, Templates)> = OnceLock::new();
+    M.get_or_init(|| {
+        let g: GenesisFile = serde_json::from_slice(&std::fs::read(manifest_path()).unwrap()).unwrap();
+        let t = Templates::from_manifest(&g).unwrap();
+        (g, t)
+    })
+}
+
+fn t() -> &'static Templates {
+    &manifest().1
+}
+
+fn id() -> String {
+    manifest().0.registry_covenant_id.clone()
+}
+
+fn args() -> CliArgs {
+    let mut a = fast_args();
+    a.successor_manifest = Some(manifest_path());
+    a
+}
+
+/// The successor's UTXOs, as a wallet that builds its transactions tracks them.
+struct Succ {
+    gaps: Vec<(GapState, [u8; 32], u32)>,
+    deeds: Vec<(DeedState, [u8; 32], u32)>,
+    next: u64,
+}
+
+impl Succ {
+    fn txid(&mut self) -> [u8; 32] {
+        let mut h = [0xE0u8; 32];
+        h[..8].copy_from_slice(&self.next.to_le_bytes());
+        self.next += 1;
+        h
+    }
+
+    fn gap_out(g: &GapState) -> SimOut {
+        SimOut { value: t().params.gap_value, spk: t().gap.p2sh_spk(&g.encode()).unwrap(), covenant_id: Some(id()) }
+    }
+
+    fn deed_out(d: &DeedState) -> SimOut {
+        SimOut { value: t().params.bond, spk: t().deed.p2sh_spk(&d.encode()).unwrap(), covenant_id: Some(id()) }
+    }
+
+    fn put(&mut self, txid: [u8; 32], outs: &[(usize, Option<GapState>, Option<DeedState>)]) {
+        for (i, g, d) in outs {
+            let i = u32::try_from(*i).unwrap();
+            if let Some(g) = g {
+                self.gaps.retain(|(x, ..)| x.lo != g.lo);
+                self.gaps.push((*g, txid, i));
+            }
+            if let Some(d) = d {
+                self.deeds.retain(|(x, ..)| x.key != d.key);
+                self.deeds.push((*d, txid, i));
+            }
+        }
+    }
+
+    fn genesis() -> (Self, SimTx) {
+        let mut s = Self { gaps: vec![], deeds: vec![], next: 1 };
+        let g = t().genesis_gap();
+        let txid = s.txid();
+        let tx = SimTx {
+            txid,
+            sig_scripts: vec![vec![]],
+            inputs: vec![([0xAB; 32], 0, 0)],
+            outputs: vec![Self::gap_out(&g)],
+            payload: vec![],
+        };
+        s.put(txid, &[(0, Some(g), None)]);
+        (s, tx)
+    }
+
+    fn top(&self) -> (GapState, [u8; 32], u32) {
+        *self.gaps.iter().find(|(g, ..)| g.hi == KEY_MAX).unwrap()
+    }
+
+    fn covering(&self, key: &[u8; 32]) -> (GapState, [u8; 32], u32) {
+        *self.gaps.iter().find(|(g, ..)| g.contains(key)).unwrap()
+    }
+
+    fn set_root(&mut self, root: [u8; 32], count: u64) -> SimTx {
+        let (g, ptx, pi) = self.top();
+        let next = GapState { root, count, next: 0, ..g };
+        let txid = self.txid();
+        let tx = SimTx {
+            txid,
+            sig_scripts: vec![t().set_root_sig_script(&g, &root, count, 0).unwrap()],
+            inputs: vec![(ptx, pi, 0)],
+            outputs: vec![Self::gap_out(&next)],
+            payload: vec![],
+        };
+        self.put(txid, &[(0, Some(next), None)]);
+        tx
+    }
+
+    fn migrate(&mut self, leaves: &[Leaf], i: usize) -> SimTx {
+        let (g, ptx, pi) = self.top();
+        let leaf = &leaves[i];
+        let key = leaf.key();
+        let deed = Templates::deed_of_leaf(leaf);
+        let lower = GapState { hi: key, next: g.count, ..g };
+        let upper = GapState { lo: key, next: g.next + 1, ..g };
+        let txid = self.txid();
+        let proof = merkle::proof(leaves, i).unwrap();
+        let tx = SimTx {
+            txid,
+            sig_scripts: vec![t().migrate_sig_script(&g, &leaf.encode(), &proof).unwrap()],
+            inputs: vec![(ptx, pi, 0)],
+            outputs: vec![Self::gap_out(&lower), Self::deed_out(&deed), Self::gap_out(&upper)],
+            payload: vec![],
+        };
+        self.put(txid, &[(0, Some(lower), None), (1, None, Some(deed)), (2, Some(upper), None)]);
+        tx
+    }
+
+    fn migrate_all(&mut self, leaves: &[Leaf]) -> Vec<SimTx> {
+        (0..leaves.len()).map(|i| self.migrate(leaves, i)).collect()
+    }
+
+    fn register(&mut self, name: &str, owner: &[u8; 32], commit: &Commit) -> SimTx {
+        let key = dotk_core::key_of(name);
+        let (g, ptx, pi) = self.covering(&key);
+        let deed = DeedState::active(key, OwnerType::Pubkey, *owner, dotk_core::padded_name(name));
+        let lower = GapState { hi: key, ..g };
+        let upper = GapState { lo: key, ..g };
+        let txid = self.txid();
+        let gap_sig = t()
+            .register_sig_script(&g, name.as_bytes(), OwnerType::Pubkey as u8, owner, &commit.salt, &commit.funder_spk, &[0; 32], 1)
+            .unwrap();
+        let commit_sig = t()
+            .commit_register_sig_script(
+                &commit.state,
+                name.as_bytes(),
+                OwnerType::Pubkey as u8,
+                owner,
+                &commit.funder_spk,
+                &[0; 32],
+                &commit.salt,
+                2,
+            )
+            .unwrap();
+        let tx = SimTx {
+            txid,
+            sig_scripts: vec![gap_sig, commit_sig],
+            inputs: vec![(ptx, pi, 0), (commit.txid, 0, 0)],
+            outputs: vec![Self::deed_out(&deed), Self::gap_out(&lower), Self::gap_out(&upper)],
+            payload: vec![],
+        };
+        self.put(txid, &[(0, None, Some(deed)), (1, Some(lower), None), (2, Some(upper), None)]);
+        tx
+    }
+
+    fn transfer(&mut self, name: &str, new_owner: &[u8; 32]) -> SimTx {
+        let key = dotk_core::key_of(name);
+        let (d, ptx, pi) = *self.deeds.iter().find(|(d, ..)| d.key == key).unwrap();
+        let next = DeedState { owner_type: OwnerType::Pubkey, owner: *new_owner, ..d };
+        let txid = self.txid();
+        let tx = SimTx {
+            txid,
+            sig_scripts: vec![t().transfer_sig_script(&d, OwnerType::Pubkey as u8, new_owner, 0, None).unwrap()],
+            inputs: vec![(ptx, pi, 0)],
+            outputs: vec![Self::deed_out(&next)],
+            payload: vec![],
+        };
+        self.put(txid, &[(0, None, Some(next))]);
+        tx
+    }
+
+    fn release(&mut self, name: &str) -> SimTx {
+        let key = dotk_core::key_of(name);
+        let (d, dtx, di) = *self.deeds.iter().find(|(d, ..)| d.key == key).unwrap();
+        let (pred, ptx, pi) = *self.gaps.iter().find(|(g, ..)| g.hi == key).unwrap();
+        let (succ, stx, si) = *self.gaps.iter().find(|(g, ..)| g.lo == key).unwrap();
+        let merged = GapState { hi: succ.hi, ..pred };
+        let txid = self.txid();
+        let tx = SimTx {
+            txid,
+            sig_scripts: vec![
+                t().merge_sig_script(&pred).unwrap(),
+                t().release_sig_script(&d, 0, None).unwrap(),
+                t().absorbed_sig_script(&succ).unwrap(),
+            ],
+            inputs: vec![(ptx, pi, 0), (dtx, di, 0), (stx, si, 0)],
+            outputs: vec![Self::gap_out(&merged)],
+            payload: vec![],
+        };
+        self.deeds.retain(|(x, ..)| x.key != key);
+        self.gaps.retain(|(g, ..)| g.lo != succ.lo);
+        self.put(txid, &[(0, Some(merged), None)]);
+        tx
+    }
+}
+
+struct Commit {
+    txid: [u8; 32],
+    state: CommitState,
+    funder_spk: Vec<u8>,
+    salt: [u8; 32],
+}
+
+fn funder_address() -> kaspa_addresses::Address {
+    kaspa_addresses::Address::new(kaspa_addresses::Prefix::Testnet, kaspa_addresses::Version::PubKey, &OWNER_B)
+}
+
+/// A commit for `name`, funded and refunded to `OWNER_B`.
+fn commit_tx(txid_byte: u8, name: &str, owner: &[u8; 32]) -> (Commit, SimTx) {
+    let funder_spk = owner_spk(OwnerType::Pubkey, &OWNER_B).unwrap();
+    let salt = [txid_byte; 32];
+    let c = commitment(name, OwnerType::Pubkey, owner, &funder_spk, &[0; 32], &salt);
+    let state =
+        CommitState { commitment: c, funder: funder_hash(&funder_spk), registry: dotk_indexer::convert::unhex32(&id()).unwrap() };
+    let txid = [txid_byte; 32];
+    let payload = CommitPayload { commitment: c, funder_spk: funder_spk.clone() }.encode().unwrap();
+    let tx = SimTx {
+        txid,
+        sig_scripts: vec![],
+        inputs: vec![],
+        outputs: vec![SimOut { value: t().params.commit_stake, spk: t().commit_spk(&state).unwrap(), covenant_id: None }],
+        payload,
+    };
+    (Commit { txid, state, funder_spk, salt }, tx)
+}
+
+fn refund_tx(c: &Commit) -> SimTx {
+    SimTx {
+        txid: [c.txid[0].wrapping_add(1); 32],
+        sig_scripts: vec![t().commit_refund_sig_script(&c.state, &c.funder_spk, 1, 0).unwrap(), vec![]],
+        inputs: vec![(c.txid, 0, 0), ([0x55; 32], 0, 0)],
+        outputs: vec![SimOut {
+            value: t().params.commit_stake - t().params.refund_fee,
+            spk: c.funder_spk[2..].to_vec(),
+            covenant_id: None,
+        }],
+        payload: vec![],
+    }
+}
+
+fn leaves(names: &[(&str, [u8; 32])]) -> Vec<Leaf> {
+    merkle::sorted(names.iter().map(|(n, o)| Leaf::new(n, OwnerType::Pubkey, *o).unwrap()).collect()).unwrap()
+}
+
+const NAMES: [(&str, [u8; 32]); 2] = [("alice", OWNER_A), ("bob", OWNER_B)];
+
+/// The predecessor holds alice and bob, and the chain has crossed the cutoff.
+async fn past_cutoff(name: &str) -> (Harness, World) {
+    let (h, mut w) = standard_boot(name, args()).await;
+    for (n, o) in NAMES {
+        let (s, a) = w.register(n, &o);
+        h.sim.add_block(vec![s, a]);
+    }
+    let cutoff = manifest().0.params.cutoff_daa;
+    h.sim.advance_daa(cutoff);
+    h.sim.add_block(vec![]);
+    h.wait_until("the migration list", || async { list_status(&h).await.is_some() }).await;
+    (h, w)
+}
+
+async fn list_status(h: &Harness) -> Option<String> {
+    let mut conn = h.app.backends.db.acquire().await.unwrap();
+    db::get_var(&mut conn, dotk_indexer::successor::VAR_MIGRATION_LIST).await.unwrap()
+}
+
+async fn mine(h: &Harness, txs: Vec<SimTx>) {
+    h.sim.add_block(txs);
+    let tip = h.sim.chain_hashes().last().copied().unwrap();
+    h.wait_until("the block commits", || async { h.checkpoint().await == Some(dotk_indexer::convert::hex32(&tip)) }).await;
+    dotk_indexer::successor::refresh(&h.app).await;
+}
+
+async fn past_open(h: &Harness) {
+    h.sim.advance_daa(manifest().0.params.open_daa);
+    mine(h, vec![]).await;
+}
+
+async fn health(h: &Harness) -> (StatusCode, serde_json::Value) {
+    let (status, _, v) = Web::new(h).get_json("/v1/health").await;
+    (status, v["successor"].clone())
+}
+
+fn switchover(h: &Harness) -> dotk_indexer::successor::Switchover {
+    h.app.deployment.successor.as_ref().unwrap().status.read().unwrap().switchover.clone().unwrap()
+}
+
+#[tokio::test]
+async fn the_list_is_built_at_the_cutoff_from_the_predecessor() {
+    let (h, _w) = past_cutoff("succ_list").await;
+    assert_eq!(list_status(&h).await.as_deref(), Some("built"));
+    let mut conn = h.app.backends.db.acquire().await.unwrap();
+    assert_eq!(db::migration_list(&mut conn).await.unwrap(), leaves(&NAMES));
+    drop(conn);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_reorg_across_the_cutoff_unbuilds_the_list() {
+    let (h, _w) = past_cutoff("succ_list_reorg").await;
+    h.sim.reorg(1, vec![]);
+    h.sim.pad(1);
+    h.wait_until("the list unbuilds and rebuilds", || async { list_status(&h).await.as_deref() == Some("built") }).await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_complete_migration_with_the_right_root_switches_and_serves_the_successor() {
+    let (h, _w) = past_cutoff("succ_switch").await;
+    let list = leaves(&NAMES);
+    let (mut s, genesis) = Succ::genesis();
+    let root = s.set_root(merkle::root(&list).unwrap(), 2);
+    let mut block = vec![genesis, root];
+    block.extend(s.migrate_all(&list));
+    mine(&h, block).await;
+    let before = switchover(&h);
+    assert!(matches!(before.refusal, Some(dotk_indexer::successor::Refusal::BeforeOpen { .. })), "{before:?}");
+    assert!(!before.root_mismatch);
+
+    past_open(&h).await;
+    assert!(switchover(&h).switched, "{:?}", switchover(&h));
+    let web = Web::new(&h);
+    let (status, _, _) = web.get_json("/v1/names/alice").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "an unproven successor is withheld");
+
+    h.selftest_now().await;
+    let (status, succ) = health(&h).await;
+    assert_eq!(status, StatusCode::OK, "{succ}");
+    assert_eq!(succ["current"], true);
+    assert_eq!(succ["proven"], true, "{succ}");
+    let (status, _, v) = web.get_json("/v1/names/alice").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["registryCovenantId"], id());
+    assert_eq!(v["owner"], faster_hex::hex_string(&OWNER_A));
+    let (status, _, _) = web.get_json("/v1/keyspace").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "the predecessor's keyspace is no longer current");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_wrong_root_is_reported_and_never_switches() {
+    let (h, _w) = past_cutoff("succ_wrong_root").await;
+    let forged = leaves(&[("alice", OWNER_B), ("bob", OWNER_B)]);
+    let (mut s, genesis) = Succ::genesis();
+    let root = s.set_root(merkle::root(&forged).unwrap(), 2);
+    mine(&h, vec![genesis, root]).await;
+    let (status, succ) = health(&h).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "the mismatch shows during the review: {succ}");
+    assert_eq!(succ["rootMismatch"], true);
+
+    mine(&h, s.migrate_all(&forged)).await;
+    past_open(&h).await;
+    let now = switchover(&h);
+    assert!(!now.switched);
+    assert!(matches!(now.refusal, Some(dotk_indexer::successor::Refusal::RootMismatch { .. })), "{now:?}");
+    let (status, _, v) = Web::new(&h).get_json("/v1/names/alice").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["registryCovenantId"], REGISTRY_COVENANT_ID, "the predecessor stays current");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_empty_top_gap_at_the_opening_never_switches() {
+    let (h, _w) = past_cutoff("succ_empty_top").await;
+    let (_s, genesis) = Succ::genesis();
+    mine(&h, vec![genesis]).await;
+    past_open(&h).await;
+    assert_eq!(switchover(&h).refusal, Some(dotk_indexer::successor::Refusal::NoRoot));
+    let (status, succ) = health(&h).await;
+    assert_eq!(status, StatusCode::OK, "{succ}");
+    assert_eq!((succ["current"].clone(), succ["rootMismatch"].clone()), (false.into(), false.into()));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_incomplete_migration_never_switches() {
+    let (h, _w) = past_cutoff("succ_incomplete").await;
+    let list = leaves(&NAMES);
+    let (mut s, genesis) = Succ::genesis();
+    let root = s.set_root(merkle::root(&list).unwrap(), 2);
+    let first = s.migrate(&list, 0);
+    mine(&h, vec![genesis, root, first]).await;
+    past_open(&h).await;
+    assert_eq!(switchover(&h).refusal, Some(dotk_indexer::successor::Refusal::Incomplete { next: 1, count: 2 }));
+    mine(&h, vec![s.migrate(&list, 1)]).await;
+    assert!(switchover(&h).switched, "the last leaf completes the migration");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn commits_are_catalogued_until_a_refund_or_a_register_spends_them() {
+    let (h, _w) = past_cutoff("succ_commits").await;
+    let list = leaves(&NAMES);
+    let (mut s, genesis) = Succ::genesis();
+    let root = s.set_root(merkle::root(&list).unwrap(), 2);
+    let mut block = vec![genesis, root];
+    block.extend(s.migrate_all(&list));
+    mine(&h, block).await;
+
+    let (c1, tx1) = commit_tx(0x31, "carol", &OWNER_A);
+    let (c2, tx2) = commit_tx(0x41, "dave", &OWNER_A);
+    mine(&h, vec![tx1, tx2]).await;
+    h.selftest_now().await;
+    let uri = format!("/v1/addresses/{}/commits", funder_address());
+    let web = Web::new(&h);
+    let (status, _, v) = web.get_json(&uri).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let commits = v["commits"].as_array().unwrap();
+    assert_eq!(commits.len(), 2, "{v}");
+    let accepted = commits[0]["acceptedDaa"].as_u64().unwrap();
+    assert_eq!(commits[0]["maturesDaa"].as_u64().unwrap(), accepted + manifest().0.params.t_commit);
+
+    mine(&h, vec![refund_tx(&c1)]).await;
+    let reg = s.register("dave", &OWNER_A, &c2);
+    mine(&h, vec![reg]).await;
+    h.selftest_now().await;
+    let (_, _, v) = web.get_json(&uri).await;
+    assert_eq!(v["commits"].as_array().unwrap().len(), 0, "{v}");
+
+    let mut conn = h.app.backends.db.acquire().await.unwrap();
+    let dave = db::get_deed_in(&mut conn, Registry::Successor, &dotk_core::key_of("dave")).await.unwrap().unwrap();
+    assert_eq!(dave.owner, Some(OWNER_A));
+    drop(conn);
+
+    h.sim.reorg(1, vec![]);
+    h.sim.pad(1);
+    h.wait_until("the register unwinds", || async {
+        let mut conn = h.app.backends.db.acquire().await.unwrap();
+        db::get_deed_in(&mut conn, Registry::Successor, &dotk_core::key_of("dave")).await.unwrap().is_none()
+            && db::all_commits(&mut conn).await.unwrap().len() == 1
+    })
+    .await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn the_history_spans_both_registries() {
+    let (h, _w) = past_cutoff("succ_history").await;
+    let list = leaves(&NAMES);
+    let (mut s, genesis) = Succ::genesis();
+    let root = s.set_root(merkle::root(&list).unwrap(), 2);
+    let mut block = vec![genesis, root];
+    block.extend(s.migrate_all(&list));
+    mine(&h, block).await;
+    mine(&h, vec![s.transfer("alice", &OWNER_B)]).await;
+    mine(&h, vec![s.release("bob")]).await;
+    past_open(&h).await;
+
+    let ops = |rows: Vec<dotk_indexer::model::HistoryRow>| rows.iter().map(|r| (r.registry, r.op)).collect::<Vec<_>>();
+    assert_eq!(
+        ops(h.history(&dotk_core::key_of("alice")).await),
+        [
+            (Registry::Predecessor, HistoryOp::Register),
+            (Registry::Predecessor, HistoryOp::Activate),
+            (Registry::Successor, HistoryOp::Migrate),
+            (Registry::Successor, HistoryOp::Transfer),
+        ]
+    );
+    assert_eq!(
+        ops(h.history(&dotk_core::key_of("bob")).await)[2..],
+        [(Registry::Successor, HistoryOp::Migrate), (Registry::Successor, HistoryOp::Release)]
+    );
+    let (status, _, v) =
+        Web::new(&h).get_json(&format!("/v1/keys/{}/history", dotk_indexer::convert::hex32(&dotk_core::key_of("alice")))).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["complete"], true, "{v}");
+    assert_eq!(v["entries"][0]["registry"], id());
+    assert_eq!(v["entries"][1]["op"], "migrate");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_snapshot_taken_after_the_switchover_bootstraps_a_fresh_indexer() {
+    let (ha, _w) = past_cutoff("succ_snap_a").await;
+    let list = leaves(&NAMES);
+    let (mut s, genesis) = Succ::genesis();
+    let root = s.set_root(merkle::root(&list).unwrap(), 2);
+    let mut block = vec![genesis, root];
+    block.extend(s.migrate_all(&list));
+    mine(&ha, block).await;
+    past_open(&ha).await;
+    assert!(switchover(&ha).switched);
+
+    let window = snapshot::export_event_window(ha.app.deployment.net_bps);
+    let snap = snapshot::export(&ha.app.backends.db, REGISTRY_COVENANT_ID, window, std::time::Duration::ZERO).await.unwrap();
+    let body = serde_json::to_string(&snap).unwrap();
+    let parsed: snapshot::Snapshot = serde_json::from_str(&body).unwrap();
+    assert!(parsed.successor.as_ref().is_some_and(|s| s.migration_list.is_some()), "the snapshot carries the list");
+
+    let pool_b = fresh_pool("succ_snap_b").await;
+    db::migrate(&pool_b).await.unwrap();
+    let succ = Successor::load(&manifest_path(), None, "testnet-10", REGISTRY_COVENANT_ID).unwrap();
+    let (checkpoint, _) = snapshot::import_with(&pool_b, &parsed, &genesis_file(), Some(&succ)).await.unwrap();
+    let hb = Harness::boot(pool_b, ha.sim.clone(), args(), checkpoint);
+    mine(&hb, vec![]).await;
+    assert!(switchover(&hb).switched, "{:?}", switchover(&hb));
+    hb.selftest_now().await;
+    let (status, _, v) = Web::new(&hb).get_json("/v1/names/bob").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["registryCovenantId"], id());
+
+    mine(&hb, vec![s.transfer("bob", &OWNER_A)]).await;
+    hb.selftest_now().await;
+    let (_, _, v) = Web::new(&hb).get_json("/v1/names/bob").await;
+    assert_eq!(v["owner"], faster_hex::hex_string(&OWNER_A), "the fresh indexer follows the stream");
+    ha.stop().await;
+    hb.stop().await;
+}
+
+#[tokio::test]
+async fn a_listed_seller_contract_sends_the_name_back_to_its_seller() {
+    let escrow = [0x5E; 32];
+    let sellers = std::env::temp_dir().join(format!("dotk-sellers-{}.json", std::process::id()));
+    std::fs::write(&sellers, format!("[\"{}\"]", faster_hex::hex_string(&escrow))).unwrap();
+    let mut a = args();
+    a.migration_sellers = Some(sellers.clone());
+    let (h, mut w) = standard_boot("succ_sellers", a).await;
+    let (s1, a1) = w.register("alice", &OWNER_A);
+    let (s2, a2) = w.register("bob", &OWNER_B);
+    h.sim.add_block(vec![s1, a1, s2, a2]);
+    let held = w.transfer_to_script("alice", &escrow);
+    let kept = w.transfer_to_script("bob", &[0x5F; 32]);
+    h.sim.add_block(vec![held, kept]);
+    h.sim.advance_daa(manifest().0.params.cutoff_daa);
+    h.sim.add_block(vec![]);
+    h.wait_until("the migration list", || async { list_status(&h).await.is_some() }).await;
+    std::fs::remove_file(&sellers).unwrap();
+
+    let mut conn = h.app.backends.db.acquire().await.unwrap();
+    let list = db::migration_list(&mut conn).await.unwrap();
+    drop(conn);
+    let expected = merkle::sorted(vec![
+        Leaf::new("alice", OwnerType::Pubkey, OWNER_A).unwrap(),
+        Leaf::new("bob", OwnerType::ScriptHash, [0x5F; 32]).unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(list, expected);
+    h.stop().await;
+}

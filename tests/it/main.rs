@@ -15,6 +15,7 @@ mod repair_guards;
 mod replay;
 mod scenarios;
 mod snapshot_import;
+mod successor;
 mod supervision;
 mod undo_prop;
 mod web_api;
