@@ -36,7 +36,8 @@ pub(crate) async fn successor_pass(pass: &mut Pass<'_>, s: &Successor) -> Result
         verdict = SuccessorVerdict { failing, ..again };
     }
     drop_refuted_commits(pass, &mut verdict).await?;
-    verdict.proven = verdict.partition.is_none() && verdict.failing.iter().all(|f| f.starts_with("commit:"));
+    verdict.proven =
+        verdict.gaps_checked > 0 && verdict.partition.is_none() && verdict.failing.iter().all(|f| f.starts_with("commit:"));
     Ok(verdict)
 }
 
@@ -55,6 +56,14 @@ async fn drop_refuted_commits(pass: &mut Pass<'_>, verdict: &mut SuccessorVerdic
     Ok(())
 }
 
+/// A UTXO that a row says the node holds. A bound one must carry the successor's covenant id.
+struct Wanted {
+    id: String,
+    addr: Address,
+    outpoint: ([u8; 32], u32),
+    bound: bool,
+}
+
 async fn probe_once(pass: &mut Pass<'_>, s: &Successor) -> Result<SuccessorVerdict> {
     let app = pass.app;
     pass.gate().await?;
@@ -64,56 +73,10 @@ async fn probe_once(pass: &mut Pass<'_>, s: &Successor) -> Result<SuccessorVerdi
     let commits = db::all_commits(&mut conn).await?;
     drop(conn);
 
-    let mut broken = Vec::new();
-    let mut wanted: Vec<(String, Address, ([u8; 32], u32), bool)> = Vec::new();
-    for g in &gaps {
-        let spk = s.templates.gap.p2sh_spk(&g.state.encode())?;
-        wanted.push((format!("gap:{}", hex32(&g.state.lo)), address(app, spk)?, (g.txid, g.index), true));
-    }
-    for (key, row) in &deeds {
-        let id = format!("deed:{}", hex32(key));
-        let (Some(state), Some(txid), Some(index)) = (row.deed_state(*key), row.outpoint_txid, row.outpoint_index) else {
-            broken.push(id);
-            continue;
-        };
-        wanted.push((id, address(app, s.templates.deed.p2sh_spk(&state.encode())?)?, (txid, index), true));
-    }
-    for c in &commits {
-        let state = dotk_core::v2::CommitState {
-            commitment: c.commitment,
-            funder: dotk_core::v2::commit::funder_hash(&c.funder_spk),
-            registry: s.covenant_id,
-        };
-        wanted.push((
-            format!("commit:{}:{}", hex32(&c.txid), c.idx),
-            address(app, s.templates.commit_spk(&state)?)?,
-            (c.txid, c.idx),
-            false,
-        ));
-    }
-
-    let addrs: Vec<Address> = wanted.iter().map(|w| w.1.clone()).collect();
-    let mut found: HashMap<([u8; 32], u32), (String, Option<String>)> = HashMap::new();
-    let chunk = usize::try_from(app.deployment.args.selftest_probe_chunk)?;
-    for part in addrs.chunks(chunk) {
-        ensure_running(&app.progress)?;
-        for hit in pass.node.utxos_by_addresses(part).await? {
-            found.insert((hit.txid, hit.index), (hit.address, hit.covenant_id));
-        }
-    }
-    let mut failing: Vec<String> = wanted
-        .iter()
-        .filter(|(_, addr, outpoint, bound)| match found.get(outpoint) {
-            Some((at, cid)) => *at != addr.to_string() || (*bound && cid.as_deref() != Some(s.covenant_id_hex())),
-            None => true,
-        })
-        .map(|w| w.0.clone())
-        .collect();
-    failing.extend(broken);
-
+    let (wanted, mut failing) = wanted(app, s, &gaps, &deeds, &commits)?;
+    failing.extend(missing(pass, s, &wanted).await?);
     let keys: Vec<[u8; 32]> = deeds.iter().map(|(k, _)| *k).collect();
     let states: Vec<_> = gaps.iter().map(|g| g.state).collect();
-    let partition = partition_fault(&states, &keys);
     Ok(SuccessorVerdict {
         proven: false,
         finished_ms: App::now_ms(),
@@ -122,6 +85,63 @@ async fn probe_once(pass: &mut Pass<'_>, s: &Successor) -> Result<SuccessorVerdi
         commits_checked: commits.len() as u64,
         failing,
         commits_dropped: 0,
-        partition,
+        partition: partition_fault(&states, &keys),
     })
+}
+
+/// The UTXOs to probe, and the ids of rows that name no outpoint.
+fn wanted(
+    app: &App,
+    s: &Successor,
+    gaps: &[db::SuccessorGap],
+    deeds: &[([u8; 32], crate::model::DeedRow)],
+    commits: &[db::CommitRow],
+) -> Result<(Vec<Wanted>, Vec<String>)> {
+    let mut broken = Vec::new();
+    let mut wanted = Vec::new();
+    for g in gaps {
+        let addr = address(app, s.templates.gap.p2sh_spk(&g.state.encode())?)?;
+        wanted.push(Wanted { id: format!("gap:{}", hex32(&g.state.lo)), addr, outpoint: (g.txid, g.index), bound: true });
+    }
+    for (key, row) in deeds {
+        let id = format!("deed:{}", hex32(key));
+        let (Some(state), Some(txid), Some(index)) = (row.deed_state(*key), row.outpoint_txid, row.outpoint_index) else {
+            broken.push(id);
+            continue;
+        };
+        let addr = address(app, s.templates.deed.p2sh_spk(&state.encode())?)?;
+        wanted.push(Wanted { id, addr, outpoint: (txid, index), bound: true });
+    }
+    for c in commits {
+        let state = dotk_core::v2::CommitState {
+            commitment: c.commitment,
+            funder: dotk_core::v2::commit::funder_hash(&c.funder_spk),
+            registry: s.covenant_id,
+        };
+        let addr = address(app, s.templates.commit_spk(&state)?)?;
+        wanted.push(Wanted { id: format!("commit:{}:{}", hex32(&c.txid), c.idx), addr, outpoint: (c.txid, c.idx), bound: false });
+    }
+    Ok((wanted, broken))
+}
+
+/// The ids whose UTXO the node does not hold where the row says.
+async fn missing(pass: &mut Pass<'_>, s: &Successor, wanted: &[Wanted]) -> Result<Vec<String>> {
+    let app = pass.app;
+    let addrs: Vec<Address> = wanted.iter().map(|w| w.addr.clone()).collect();
+    let mut found: HashMap<([u8; 32], u32), (String, Option<String>)> = HashMap::new();
+    let chunk = usize::try_from(app.deployment.args.selftest_probe_chunk)?;
+    for part in addrs.chunks(chunk) {
+        ensure_running(&app.progress)?;
+        for hit in pass.node.utxos_by_addresses(part).await? {
+            found.insert((hit.txid, hit.index), (hit.address, hit.covenant_id));
+        }
+    }
+    Ok(wanted
+        .iter()
+        .filter(|w| match found.get(&w.outpoint) {
+            Some((at, cid)) => *at != w.addr.to_string() || (w.bound && cid.as_deref() != Some(s.covenant_id_hex())),
+            None => true,
+        })
+        .map(|w| w.id.clone())
+        .collect())
 }

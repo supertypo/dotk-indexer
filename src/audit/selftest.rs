@@ -535,24 +535,27 @@ async fn selftest_on_one_node(app: &App) -> Result<(SelfTestReport, Option<Snaps
             true
         }
     };
-    let successor_failed = match &app.deployment.successor {
-        Some(s) => match super::successor::successor_pass(&mut pass, s).await {
-            Ok(v) => {
-                log_successor(&v);
-                let owed = !v.proven;
-                s.status.write().expect("status lock").verdict = Some(v);
-                owed
-            }
-            Err(e) if e.is::<ShuttingDown>() || e.is::<FellBehind>() => return Err(e),
-            Err(e) => {
-                log::warn!("successor self-test errored (previous verdict kept): {e:#}");
-                true
-            }
-        },
-        None => false,
-    };
+    let successor_failed = successor_pass(&mut pass).await?;
     app.verdict.owe_followup(owed || cards_failed || successor_failed);
     Ok((report, publishable))
+}
+
+/// Whether the successor's pass owes a follow-up.
+async fn successor_pass(pass: &mut Pass<'_>) -> Result<bool> {
+    let Some(s) = &pass.app.deployment.successor else { return Ok(false) };
+    match super::successor::successor_pass(pass, s).await {
+        Ok(v) => {
+            log_successor(&v);
+            let owed = !v.proven;
+            s.status.write().expect("status lock").verdict = Some(v);
+            Ok(owed)
+        }
+        Err(e) if e.is::<ShuttingDown>() || e.is::<FellBehind>() => Err(e),
+        Err(e) => {
+            log::warn!("successor self-test errored (previous verdict kept): {e:#}");
+            Ok(true)
+        }
+    }
 }
 
 /// The third value is whether a follow-up pass is owed.

@@ -222,46 +222,17 @@ fn active_row(d: &DeedState, outpoint: ([u8; 32], u32), value: u64, accepted_daa
 /// consensus accepted. A mismatch stops the batch, because the indexer then holds a decoder or a
 /// manifest that disagrees with the chain.
 fn derive(s: &Successor, block: &ChainBlock, tx: &AcceptedTx) -> Result<Writes> {
-    let gap_at = |state: GapState, idx: usize| -> Result<SuccessorGap> {
-        output(tx, idx, &gap_spk(s, &state)?, "gap")?;
-        Ok(SuccessorGap { state, txid: tx.txid, index: u32::try_from(idx)? })
-    };
+    let d = Derive { s, tx, daa: block.daa_score };
     let mut w = Writes::default();
-    let op = match s.templates.classify(&tx.sig_scripts).map_err(anyhow::Error::msg)? {
-        Some(op) => op,
-        None => {
-            w.gaps_put.push(gap_at(s.templates.genesis_gap(), 0).context("a bound transaction that is no registry spend")?);
-            return Ok(w);
-        }
+    let Some(op) = s.templates.classify(&tx.sig_scripts).map_err(anyhow::Error::msg)? else {
+        w.gaps_put.push(d.gap_at(s.templates.genesis_gap(), 0).context("a bound transaction that is no registry spend")?);
+        return Ok(w);
     };
     match op {
-        RegistryOp::SetRoot { gap, root, count } => {
-            w.gaps_put.push(gap_at(GapState { root, count, next: 0, ..gap }, 0)?);
-        }
-        RegistryOp::Migrate { gap, leaf } => {
-            let key = leaf.key();
-            let deed = dotk_core::v2::Templates::deed_of_leaf(&leaf);
-            let value = output(tx, 1, &deed_spk(s, &deed)?, "deed")?;
-            w.gaps_put.push(gap_at(GapState { hi: key, next: gap.count, ..gap }, 0)?);
-            w.gaps_put.push(gap_at(GapState { lo: key, next: gap.next + 1, ..gap }, 2)?);
-            let row = active_row(&deed, (tx.txid, 1), value, Some(block.daa_score))?;
-            w.history = Some((HistoryOp::Migrate, key, Some(row.clone())));
-            w.deeds.push((key, Some(row)));
-        }
+        RegistryOp::SetRoot { gap, root, count } => w.gaps_put.push(d.gap_at(GapState { root, count, next: 0, ..gap }, 0)?),
+        RegistryOp::Migrate { gap, leaf } => d.migrate(&mut w, gap, &leaf)?,
         RegistryOp::Register { gap, name, owner_type, owner, card_hash, .. } => {
-            let key = dotk_core::names::key_of(&name);
-            let deed = DeedState::active(key, owner_type, owner, dotk_core::names::padded_name(&name));
-            let value = output(tx, 0, &deed_spk(s, &deed)?, "deed")?;
-            let has_card = card_hash != ZERO32;
-            let first_gap = if has_card { 2 } else { 1 };
-            w.gaps_put.push(gap_at(GapState { hi: key, ..gap }, first_gap)?);
-            w.gaps_put.push(gap_at(GapState { lo: key, ..gap }, first_gap + 1)?);
-            if has_card {
-                w.card = card_mint(tx, &key);
-            }
-            let row = active_row(&deed, (tx.txid, 0), value, Some(block.daa_score))?;
-            w.history = Some((HistoryOp::Activate, key, Some(row.clone())));
-            w.deeds.push((key, Some(row)));
+            d.register(&mut w, gap, &name, owner_type, owner, card_hash != ZERO32)?;
         }
         RegistryOp::Transfer { spent, new_owner_type, new_owner } => {
             let deed = DeedState { owner_type: new_owner_type, owner: new_owner, ..spent };
@@ -274,13 +245,62 @@ fn derive(s: &Successor, block: &ChainBlock, tx: &AcceptedTx) -> Result<Writes> 
             w.deeds.push((spent.key, Some(row)));
         }
         RegistryOp::Release { pred, dying, succ } => {
-            w.gaps_put.push(gap_at(GapState { hi: succ.hi, ..pred }, 0)?);
+            w.gaps_put.push(d.gap_at(GapState { hi: succ.hi, ..pred }, 0)?);
             w.gaps_del.push(succ.lo);
             w.history = Some((HistoryOp::Release, dying.key, None));
             w.deeds.push((dying.key, None));
         }
     }
     Ok(w)
+}
+
+struct Derive<'a> {
+    s: &'a Successor,
+    tx: &'a AcceptedTx,
+    daa: u64,
+}
+
+impl Derive<'_> {
+    fn gap_at(&self, state: GapState, idx: usize) -> Result<SuccessorGap> {
+        output(self.tx, idx, &gap_spk(self.s, &state)?, "gap")?;
+        Ok(SuccessorGap { state, txid: self.tx.txid, index: u32::try_from(idx)? })
+    }
+
+    fn migrate(&self, w: &mut Writes, gap: GapState, leaf: &dotk_core::v2::Leaf) -> Result<()> {
+        let key = leaf.key();
+        let deed = dotk_core::v2::Templates::deed_of_leaf(leaf);
+        let value = output(self.tx, 1, &deed_spk(self.s, &deed)?, "deed")?;
+        w.gaps_put.push(self.gap_at(GapState { hi: key, next: gap.count, ..gap }, 0)?);
+        w.gaps_put.push(self.gap_at(GapState { lo: key, next: gap.next + 1, ..gap }, 2)?);
+        let row = active_row(&deed, (self.tx.txid, 1), value, Some(self.daa))?;
+        w.history = Some((HistoryOp::Migrate, key, Some(row.clone())));
+        w.deeds.push((key, Some(row)));
+        Ok(())
+    }
+
+    fn register(
+        &self,
+        w: &mut Writes,
+        gap: GapState,
+        name: &str,
+        owner_type: OwnerType,
+        owner: [u8; 32],
+        has_card: bool,
+    ) -> Result<()> {
+        let key = dotk_core::names::key_of(name);
+        let deed = DeedState::active(key, owner_type, owner, dotk_core::names::padded_name(name));
+        let value = output(self.tx, 0, &deed_spk(self.s, &deed)?, "deed")?;
+        let first_gap = if has_card { 2 } else { 1 };
+        w.gaps_put.push(self.gap_at(GapState { hi: key, ..gap }, first_gap)?);
+        w.gaps_put.push(self.gap_at(GapState { lo: key, ..gap }, first_gap + 1)?);
+        if has_card {
+            w.card = card_mint(self.tx, &key);
+        }
+        let row = active_row(&deed, (self.tx.txid, 0), value, Some(self.daa))?;
+        w.history = Some((HistoryOp::Activate, key, Some(row.clone())));
+        w.deeds.push((key, Some(row)));
+        Ok(())
+    }
 }
 
 /// A card that fails to decode or to match its output is skipped, and the spend stands.
@@ -294,7 +314,7 @@ fn card_mint(tx: &AcceptedTx, key: &[u8; 32]) -> Option<CardRow> {
         }
     };
     let (value, spk) = tx.outputs.get(1)?;
-    (mint.state.key == *key && *spk == mint.state.spk()).then(|| CardRow {
+    (mint.state.key == *key && *spk == mint.state.spk()).then_some(CardRow {
         txid: tx.txid,
         idx: 1,
         state: mint.state,
@@ -306,7 +326,7 @@ fn card_mint(tx: &AcceptedTx, key: &[u8; 32]) -> Option<CardRow> {
 
 type HistoryWrite = (HistoryOp, [u8; 32], Option<DeedRow>, CardChange);
 
-async fn write(conn: &mut PgConnection, w: Writes, undo: &mut Vec<Undo>) -> Result<Option<HistoryWrite>> {
+async fn write_gaps(conn: &mut PgConnection, w: &Writes, undo: &mut Vec<Undo>) -> Result<()> {
     for lo in &w.gaps_del {
         let prev = db::get_successor_gap(conn, lo).await?;
         if prev.is_none() {
@@ -320,6 +340,11 @@ async fn write(conn: &mut PgConnection, w: Writes, undo: &mut Vec<Undo>) -> Resu
         db::upsert_successor_gap(conn, gap).await?;
         undo.push(Undo::Gap { lo: gap.state.lo, prev });
     }
+    Ok(())
+}
+
+async fn write(conn: &mut PgConnection, w: Writes, undo: &mut Vec<Undo>) -> Result<Option<HistoryWrite>> {
+    write_gaps(conn, &w, undo).await?;
     let mut card_before = false;
     let mut written: Option<DeedRow> = None;
     for (key, row) in &w.deeds {

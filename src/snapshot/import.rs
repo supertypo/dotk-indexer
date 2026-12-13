@@ -82,7 +82,7 @@ pub async fn import_with(
         (Some(s), Some(section)) => super::successor::import(&mut tx, section, s).await?,
         (Some(s), None) => db::set_var(&mut tx, super::successor::VAR_SUCCESSOR, s.covenant_id_hex()).await?,
         (None, Some(section)) => {
-            log::warn!("the snapshot carries successor {}, which this indexer does not follow", section.registry_covenant_id)
+            log::warn!("the snapshot carries successor {}, which this indexer does not follow", section.registry_covenant_id);
         }
         (None, None) => {}
     }

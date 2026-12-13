@@ -64,6 +64,50 @@ pub struct ExportLeaf {
     pub owner: String,
 }
 
+impl From<&SuccessorGap> for ExportSuccessorGap {
+    fn from(g: &SuccessorGap) -> Self {
+        Self {
+            lo: hex32(&g.state.lo),
+            hi: hex32(&g.state.hi),
+            root: hex32(&g.state.root),
+            count: g.state.count,
+            next: g.state.next,
+            outpoint_txid: hex32(&g.txid),
+            outpoint_index: g.index,
+        }
+    }
+}
+
+impl From<&CommitRow> for ExportCommit {
+    fn from(c: &CommitRow) -> Self {
+        Self {
+            txid: hex32(&c.txid),
+            idx: c.idx,
+            commitment: hex32(&c.commitment),
+            funder_spk: faster_hex::hex_string(&c.funder_spk),
+            value: c.value,
+            accepted_daa: c.accepted_daa,
+        }
+    }
+}
+
+impl TryFrom<&ExportCommit> for CommitRow {
+    type Error = anyhow::Error;
+
+    fn try_from(c: &ExportCommit) -> Result<Self> {
+        let mut funder_spk = vec![0u8; c.funder_spk.len() / 2];
+        faster_hex::hex_decode(c.funder_spk.as_bytes(), &mut funder_spk).context("a commit's funderSpk")?;
+        Ok(Self {
+            txid: unhex32(&c.txid)?,
+            idx: c.idx,
+            commitment: unhex32(&c.commitment)?,
+            funder_spk,
+            value: c.value,
+            accepted_daa: c.accepted_daa,
+        })
+    }
+}
+
 pub(super) async fn export(conn: &mut PgConnection) -> Result<Option<SuccessorSnapshot>> {
     let Some(id) = db::get_var(conn, VAR_SUCCESSOR).await? else { return Ok(None) };
     let gaps = db::all_successor_gaps(conn).await?;
@@ -75,30 +119,9 @@ pub(super) async fn export(conn: &mut PgConnection) -> Result<Option<SuccessorSn
     };
     Ok(Some(SuccessorSnapshot {
         registry_covenant_id: id,
-        gaps: gaps
-            .iter()
-            .map(|g| ExportSuccessorGap {
-                lo: hex32(&g.state.lo),
-                hi: hex32(&g.state.hi),
-                root: hex32(&g.state.root),
-                count: g.state.count,
-                next: g.state.next,
-                outpoint_txid: hex32(&g.txid),
-                outpoint_index: g.index,
-            })
-            .collect(),
+        gaps: gaps.iter().map(ExportSuccessorGap::from).collect(),
         deeds: deeds.iter().map(ExportDeed::from).collect(),
-        commits: commits
-            .iter()
-            .map(|c| ExportCommit {
-                txid: hex32(&c.txid),
-                idx: c.idx,
-                commitment: hex32(&c.commitment),
-                funder_spk: faster_hex::hex_string(&c.funder_spk),
-                value: c.value,
-                accepted_daa: c.accepted_daa,
-            })
-            .collect(),
+        commits: commits.iter().map(ExportCommit::from).collect(),
         migration_list: migration_list.map(|leaves| {
             leaves
                 .iter()
@@ -132,32 +155,27 @@ pub(super) async fn import(conn: &mut PgConnection, section: &SuccessorSnapshot,
         db::upsert_deed_in(conn, Registry::Successor, &key, &row).await?;
     }
     for c in &section.commits {
-        let mut funder_spk = vec![0u8; c.funder_spk.len() / 2];
-        faster_hex::hex_decode(c.funder_spk.as_bytes(), &mut funder_spk).context("a commit's funderSpk")?;
-        let row = CommitRow {
-            txid: unhex32(&c.txid)?,
-            idx: c.idx,
-            commitment: unhex32(&c.commitment)?,
-            funder_spk,
-            value: c.value,
-            accepted_daa: c.accepted_daa,
-        };
-        db::upsert_commit(conn, &row).await?;
+        db::upsert_commit(conn, &CommitRow::try_from(c)?).await?;
     }
     if let Some(list) = &section.migration_list {
-        let leaves = list
-            .iter()
-            .map(|l| {
-                let ot = OwnerType::from_byte(l.owner_type).with_context(|| format!("unknown owner type {}", l.owner_type))?;
-                Leaf::new(&l.name, ot, unhex32(&l.owner)?).map_err(anyhow::Error::msg)
-            })
-            .collect::<Result<Vec<_>>>()
-            .context("the snapshot's migration list")?;
-        let sorted = dotk_core::v2::merkle::sorted(leaves.clone()).map_err(anyhow::Error::msg)?;
-        ensure!(sorted == leaves, "the snapshot's migration list is not in key order");
-        db::write_migration_list(conn, &leaves).await?;
-        db::set_var(conn, VAR_MIGRATION_LIST, "imported").await?;
+        import_list(conn, list).await?;
     }
     db::set_var(conn, VAR_SUCCESSOR, s.covenant_id_hex()).await?;
+    Ok(())
+}
+
+async fn import_list(conn: &mut PgConnection, list: &[ExportLeaf]) -> Result<()> {
+    let leaves = list
+        .iter()
+        .map(|l| {
+            let ot = OwnerType::from_byte(l.owner_type).with_context(|| format!("unknown owner type {}", l.owner_type))?;
+            Leaf::new(&l.name, ot, unhex32(&l.owner)?).map_err(anyhow::Error::msg)
+        })
+        .collect::<Result<Vec<_>>>()
+        .context("the snapshot's migration list")?;
+    let sorted = dotk_core::v2::merkle::sorted(leaves.clone()).map_err(anyhow::Error::msg)?;
+    ensure!(sorted == leaves, "the snapshot's migration list is not in key order");
+    db::write_migration_list(conn, &leaves).await?;
+    db::set_var(conn, VAR_MIGRATION_LIST, "imported").await?;
     Ok(())
 }

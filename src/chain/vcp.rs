@@ -224,26 +224,32 @@ pub async fn process_response(app: &App, res: &VccResponse) -> Result<()> {
             log::warn!("dropped {stale} imported journal entries for block {}", hex32(&block.hash));
             outcome.needs_selftest = true;
         }
-        if let Some(s) = &app.deployment.successor {
-            crate::successor::before_block(&mut tx, s, block).await?;
-        }
-        let out = events::apply_block(
-            &mut tx,
-            &app.deployment.watch,
-            &app.deployment.genesis.params,
-            &app.deployment.genesis.registry_covenant_id,
-            block,
-        )
-        .await?;
-        outcome.applied_events += out.events;
-        outcome.needs_selftest |= out.needs_selftest;
-        if let Some(s) = &app.deployment.successor {
-            outcome.applied_events += crate::successor::after_block(&mut tx, s, block).await?;
-        }
+        apply_block(app, &mut tx, block, &mut outcome).await?;
     }
     db::set_var(&mut tx, db::VAR_VCP_CHECKPOINT, &last_hex).await?;
     tx.commit().await?;
     after_commit(app, res, first, last, outcome).await;
+    Ok(())
+}
+
+/// Both registries, the predecessor's events between the successor's cutoff check and its spends.
+async fn apply_block(app: &App, tx: &mut sqlx::PgConnection, block: &ChainBlock, outcome: &mut BatchOutcome) -> Result<()> {
+    if let Some(s) = &app.deployment.successor {
+        crate::successor::before_block(tx, s, block).await?;
+    }
+    let out = events::apply_block(
+        tx,
+        &app.deployment.watch,
+        &app.deployment.genesis.params,
+        &app.deployment.genesis.registry_covenant_id,
+        block,
+    )
+    .await?;
+    outcome.applied_events += out.events;
+    outcome.needs_selftest |= out.needs_selftest;
+    if let Some(s) = &app.deployment.successor {
+        outcome.applied_events += crate::successor::after_block(tx, s, block).await?;
+    }
     Ok(())
 }
 

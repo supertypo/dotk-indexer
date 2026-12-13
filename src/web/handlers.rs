@@ -191,8 +191,7 @@ pub(super) async fn get_spender_cards(
         .ok_or_else(|| err(ErrorCode::InvalidOwnerType, "a spender scheme is 0, 133 or 134, in decimal and unpadded"))?;
     let spender =
         path_key(&raw_spender).ok_or_else(|| err(ErrorCode::InvalidKey, "a spender payload is 64 lowercase hex characters"))?;
-    ready(&app.verdict).await?;
-    predecessor_only(&app)?;
+    ready(&app.verdict).await.and_then(|()| predecessor_only(&app))?;
     let mut conn = acquire(&app.backends, "a spender lookup").await?;
     let mut hits = db::cards_by_spender(&mut conn, spender_type as u8, &spender, after, i64::from(limit) + 1)
         .await
