@@ -23,7 +23,7 @@ path = "src/bin/openapi.rs"
 vergen-git2 = "10"
 
 [dependencies]
-dotk-core = { git = "https://github.com/supertypo/dotk-core", tag = "v0.13.0", features = ["node"] }
+dotk-core = { git = "https://github.com/supertypo/dotk-core", branch = "v2", features = ["node"] }
 # The revision that dotk-core and silverscript pin, so covenant semantics agree.
 kaspa-addresses = { git = "https://github.com/kaspanet/rusty-kaspa", rev = "a41a333b08848f41bf737b72592e463a6011b8ac" }
 kaspa-consensus-core = { git = "https://github.com/kaspanet/rusty-kaspa", rev = "a41a333b08848f41bf737b72592e463a6011b8ac" }
@@ -52,7 +52,7 @@ hyper-util = { version = "0.1", features = ["server", "server-graceful", "servic
 utoipa = { version = "6", features = ["repr"] }
 
 [dev-dependencies]
-dotk-core = { git = "https://github.com/supertypo/dotk-core", tag = "v0.13.0", features = ["node", "test-fixture"] }
+dotk-core = { git = "https://github.com/supertypo/dotk-core", branch = "v2", features = ["node", "test-fixture"] }
 futures = "0.3"
 tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
