@@ -24,12 +24,13 @@ vergen-git2 = "10"
 
 [dependencies]
 dotk-core = { git = "https://github.com/supertypo/dotk-core", branch = "v2", features = ["node"] }
-# The revision that dotk-core and silverscript pin, so covenant semantics agree.
-kaspa-addresses = { git = "https://github.com/kaspanet/rusty-kaspa", rev = "a41a333b08848f41bf737b72592e463a6011b8ac" }
-kaspa-consensus-core = { git = "https://github.com/kaspanet/rusty-kaspa", rev = "a41a333b08848f41bf737b72592e463a6011b8ac" }
-kaspa-txscript = { git = "https://github.com/kaspanet/rusty-kaspa", rev = "a41a333b08848f41bf737b72592e463a6011b8ac" }
-kaspa-rpc-core = { git = "https://github.com/kaspanet/rusty-kaspa", rev = "a41a333b08848f41bf737b72592e463a6011b8ac" }
-kaspa-wrpc-client = { git = "https://github.com/kaspanet/rusty-kaspa", rev = "a41a333b08848f41bf737b72592e463a6011b8ac" }
+# The rusty-kaspa release that dotk-core and silverscript v1.0.2 build on, so covenant semantics
+# agree.
+kaspa-addresses = "=2.1.0"
+kaspa-consensus-core = "=2.1.0"
+kaspa-txscript = "=2.2.0"
+kaspa-rpc-core = "=2.1.0"
+kaspa-wrpc-client = "=2.1.0"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
