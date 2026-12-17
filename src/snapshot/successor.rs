@@ -10,11 +10,12 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use utoipa::ToSchema;
 
+use super::export::EXPORT_EVENT_CAP;
 use super::format::ExportDeed;
 use crate::convert::{hex32, unhex32};
 use crate::db::{self, CommitRow, SuccessorGap};
 use crate::model::{DeedRow, OwnerTypeParam, Registry, RowKind};
-use crate::successor::{Successor, VAR_MIGRATION_LIST, VAR_PRE_CUTOFF, lifetime};
+use crate::successor::{Successor, VAR_MIGRATION_LIST, VAR_PRE_CUTOFF, journaled_rows, lifetime};
 
 /// The var that names the successor an export describes.
 pub const VAR_SUCCESSOR: &str = "successor_covenant_id";
@@ -145,7 +146,7 @@ impl TryFrom<&ExportCommit> for CommitRow {
     }
 }
 
-pub(super) async fn export(conn: &mut PgConnection, events_from: Option<u64>) -> Result<Option<SuccessorSnapshot>> {
+pub(super) async fn export(conn: &mut PgConnection, resume_window: u64) -> Result<Option<SuccessorSnapshot>> {
     let Some(id) = db::get_var(conn, VAR_SUCCESSOR).await? else { return Ok(None) };
     let gaps = db::all_successor_gaps(conn).await?;
     let deeds = db::all_deeds_in(conn, Registry::Successor).await?;
@@ -157,14 +158,11 @@ pub(super) async fn export(conn: &mut PgConnection, events_from: Option<u64>) ->
     };
     let pre_cutoff = list_var.is_none() && db::get_var(conn, VAR_PRE_CUTOFF).await?.is_some();
     let lifetimes = if pre_cutoff { export_lifetimes(conn).await? } else { Vec::new() };
-    let events = match events_from {
-        Some(from) => db::successor_events_from(conn, from)
-            .await?
-            .into_iter()
-            .map(|e| ExportSuccessorEvent { block_hash: hex32(&e.block_hash), seq: e.seq, blue_score: e.blue_score, undo: e.undo })
-            .collect(),
-        None => Vec::new(),
-    };
+    let events = db::successor_events_for_resume(conn, resume_window, EXPORT_EVENT_CAP)
+        .await?
+        .into_iter()
+        .map(|e| ExportSuccessorEvent { block_hash: hex32(&e.block_hash), seq: e.seq, blue_score: e.blue_score, undo: e.undo })
+        .collect();
     Ok(Some(SuccessorSnapshot {
         registry_covenant_id: id,
         gaps: gaps.iter().map(ExportSuccessorGap::from).collect(),
@@ -214,12 +212,11 @@ pub(super) async fn import(conn: &mut PgConnection, section: &SuccessorSnapshot,
             txid: unhex32(&g.outpoint_txid)?,
             index: g.outpoint_index,
         };
-        ensure!(gap.state.lo < gap.state.hi, "a successor gap {} is empty", g.lo);
+        check_gap(&gap)?;
         db::upsert_successor_gap(conn, &gap).await?;
     }
     for d in &section.deeds {
-        let (key, row) = <([u8; 32], DeedRow)>::try_from(d)?;
-        ensure!(row.kind == RowKind::Active, "a successor deed {} is not ACTIVE", d.key);
+        let (key, row) = checked_deed(d)?;
         db::upsert_deed_in(conn, Registry::Successor, &key, &row).await?;
     }
     for c in &section.commits {
@@ -229,7 +226,35 @@ pub(super) async fn import(conn: &mut PgConnection, section: &SuccessorSnapshot,
         import_list(conn, list).await?;
     }
     import_pre_cutoff(conn, section).await?;
+    import_events(conn, &section.events).await?;
     db::set_var(conn, VAR_SUCCESSOR, s.covenant_id_hex()).await?;
+    Ok(())
+}
+
+fn check_gap(gap: &SuccessorGap) -> Result<()> {
+    ensure!(gap.state.lo < gap.state.hi, "a successor gap {} is empty", hex32(&gap.state.lo));
+    Ok(())
+}
+
+fn checked_deed(d: &ExportDeed) -> Result<([u8; 32], DeedRow)> {
+    let (key, row) = <([u8; 32], DeedRow)>::try_from(d)?;
+    ensure!(row.kind == RowKind::Active, "a successor deed {} is not ACTIVE", d.key);
+    Ok((key, row))
+}
+
+/// An undo restores its rows unchecked, so each one passes the checks that the section's own rows pass.
+async fn import_events(conn: &mut PgConnection, events: &[ExportSuccessorEvent]) -> Result<()> {
+    for e in events {
+        let block_hash = unhex32(&e.block_hash).context("a successor journal entry's blockHash")?;
+        let (deeds, gaps) = journaled_rows(&e.undo).with_context(|| format!("successor journal entry {}:{}", e.block_hash, e.seq))?;
+        for d in &deeds {
+            checked_deed(&ExportDeed::from(d)).with_context(|| format!("successor journal entry {}:{}", e.block_hash, e.seq))?;
+        }
+        for g in &gaps {
+            check_gap(g).with_context(|| format!("successor journal entry {}:{}", e.block_hash, e.seq))?;
+        }
+        db::append_successor_event(conn, &block_hash, e.seq, e.blue_score, &e.undo).await?;
+    }
     Ok(())
 }
 
@@ -252,9 +277,6 @@ async fn import_pre_cutoff(conn: &mut PgConnection, section: &SuccessorSnapshot)
     }
     if section.pre_cutoff {
         seed_lifetimes(conn, &covered).await?;
-    }
-    for e in &section.events {
-        db::append_successor_event(conn, &unhex32(&e.block_hash)?, e.seq, e.blue_score, &e.undo).await?;
     }
     Ok(())
 }

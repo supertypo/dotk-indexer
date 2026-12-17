@@ -776,6 +776,56 @@ async fn a_name_held_by_a_seller_contract_after_a_pre_cutoff_import_goes_to_its_
     Box::pin(listed_after_a_pre_cutoff_import("succ_pre_p2sh", escrow, |w| w.transfer_to_script("bob", &escrow))).await;
 }
 
+/// Retention prunes the predecessor's journal empty here, while the successor's holds the tip.
+async fn released_with_no_predecessor_journal(name: &str) -> (Harness, Succ, SimTx, snapshot::Snapshot) {
+    let (ha, _w) = past_cutoff(name).await;
+    let mut s = switched(&ha).await;
+    let release = s.release("bob");
+    mine(&ha, vec![release.clone()]).await;
+    let mut conn = ha.app.backends.db.acquire().await.unwrap();
+    sqlx::query("DELETE FROM events").execute(&mut *conn).await.unwrap();
+    drop(conn);
+    let window = snapshot::export_event_window(ha.app.deployment.net_bps);
+    let snap = snapshot::export(&ha.app.backends.db, REGISTRY_COVENANT_ID, window, std::time::Duration::ZERO).await.unwrap();
+    let parsed: snapshot::Snapshot = serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
+    (ha, s, release, parsed)
+}
+
+#[tokio::test]
+async fn a_reorg_after_import_undoes_the_successor_when_the_predecessor_journal_is_empty() {
+    let (ha, s, release, parsed) = released_with_no_predecessor_journal("succ_journal_a").await;
+    assert!(parsed.events.is_empty());
+    assert!(!parsed.successor.as_ref().unwrap().events.is_empty(), "the successor's journal rides in the snapshot");
+
+    let pool_b = fresh_pool("succ_journal_b").await;
+    db::migrate(&pool_b).await.unwrap();
+    let succ = Successor::load(&manifest_path(), Some(&no_sellers()), "testnet-10", REGISTRY_COVENANT_ID).unwrap();
+    let (checkpoint, _) = snapshot::import_with(&pool_b, &parsed, &genesis_file(), Some(&succ)).await.unwrap();
+    let hb = Harness::boot(pool_b, ha.sim.clone(), args(), checkpoint);
+    hb.sim.reorg(1, vec![vec![release]]);
+    let tip = dotk_indexer::convert::hex32(hb.sim.chain_hashes().last().unwrap());
+    hb.wait_until("the reorg commits", || async { hb.checkpoint().await.as_deref() == Some(tip.as_str()) }).await;
+    assert!(succ_deed(&hb, "bob").await.is_none());
+    assert_eq!(succ_gaps(&hb).await, tracked_gaps(&s));
+    ha.stop().await;
+    hb.stop().await;
+}
+
+#[tokio::test]
+async fn an_import_refuses_a_successor_journal_entry_that_restores_a_bad_deed() {
+    let (ha, _s, _release, mut parsed) = released_with_no_predecessor_journal("succ_journal_bad_a").await;
+    let section = parsed.successor.as_mut().unwrap();
+    let entry = section.events.iter_mut().find(|e| e.undo.contains("\"bob\"")).expect("the release journals bob's deed");
+    entry.undo = entry.undo.replace("\"bob\"", "\"carol\"");
+
+    let pool_b = fresh_pool("succ_journal_bad_b").await;
+    db::migrate(&pool_b).await.unwrap();
+    let succ = Successor::load(&manifest_path(), Some(&no_sellers()), "testnet-10", REGISTRY_COVENANT_ID).unwrap();
+    let err = snapshot::import_with(&pool_b, &parsed, &genesis_file(), Some(&succ)).await.unwrap_err();
+    assert!(format!("{err:#}").contains("does not hash to the key"), "{err:#}");
+    ha.stop().await;
+}
+
 fn verdict(h: &Harness) -> dotk_indexer::successor::SuccessorVerdict {
     h.app.deployment.successor.as_ref().unwrap().status.read().unwrap().verdict.clone().unwrap()
 }

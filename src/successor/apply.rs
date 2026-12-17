@@ -69,6 +69,23 @@ async fn journal(conn: &mut PgConnection, block: &ChainBlock, seq: i32, undo: &[
     db::append_successor_event(conn, &block.hash, seq, block.blue_score, &text).await
 }
 
+pub type JournaledRows = (Vec<([u8; 32], DeedRow)>, Vec<SuccessorGap>);
+
+/// The deed and gap rows that a journal entry restores, so an importer can check them.
+pub fn journaled_rows(text: &str) -> Result<JournaledRows> {
+    let undo: Vec<Undo> = serde_json::from_str(text).context("a successor journal entry")?;
+    let mut deeds = Vec::new();
+    let mut gaps = Vec::new();
+    for u in undo {
+        match u {
+            Undo::Deed { key, prev: Some(row) } => deeds.push((key, row)),
+            Undo::Gap { prev: Some(gap), .. } => gaps.push(gap),
+            _ => {}
+        }
+    }
+    Ok((deeds, gaps))
+}
+
 pub async fn undo_block(conn: &mut PgConnection, block_hash: &[u8; 32]) -> Result<u32> {
     let entries = db::successor_events_for_block_desc(conn, block_hash).await?;
     let n = u32::try_from(entries.len()).context("a block journals more than u32::MAX successor events")?;

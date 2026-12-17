@@ -43,6 +43,14 @@ pub async fn verify_checkpoint(kaspad: &dyn Kaspad, snapshot: &Snapshot, net_bps
     if let Some(e) = snapshot.events.iter().find(|e| e.blue_score > ceiling) {
         anyhow::bail!("the body journals key {} at blue score {}, above the {ceiling} its checkpoint allows", e.key, e.blue_score);
     }
+    let successor_events = snapshot.successor.as_ref().map_or(&[][..], |s| &s.events[..]);
+    if let Some(e) = successor_events.iter().find(|e| e.blue_score > ceiling) {
+        anyhow::bail!(
+            "the body journals successor block {} at blue score {}, above the {ceiling} its checkpoint allows",
+            e.block_hash,
+            e.blue_score
+        );
+    }
     Ok(())
 }
 

@@ -37,7 +37,7 @@ pub use successor::{
     append_successor_event, commits_by_funder, delete_commit, delete_commit_if_matches, delete_migration_list,
     delete_successor_events_for_block, delete_successor_gap, delete_successor_gap_if_matches, get_commit, get_successor_gap,
     migration_list, prune_successor_events_below, replace_successor_gap_if_matches, stored_lifetime, successor_event_exists,
-    successor_events_for_block_desc, successor_events_from, successor_neighborhood, top_successor_gap, upsert_commit,
+    successor_events_for_block_desc, successor_events_for_resume, successor_neighborhood, top_successor_gap, upsert_commit,
     upsert_successor_gap, write_migration_list, write_stored_lifetime,
 };
 pub use vars::{VAR_HISTORY_EPOCH, VAR_VCP_CHECKPOINT, get_var, get_var_for_update, has_checkpoint, rotate_history_epoch, set_var};

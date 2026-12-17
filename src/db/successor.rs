@@ -344,14 +344,24 @@ pub struct SuccessorEventRow {
     pub undo: String,
 }
 
-pub async fn successor_events_from(conn: &mut PgConnection, blue_score: u64) -> Result<Vec<SuccessorEventRow>> {
+/// The successor's resume section, oldest first, bounded as `events_for_resume` bounds the predecessor's.
+pub async fn successor_events_for_resume(conn: &mut PgConnection, window: u64, cap: i64) -> Result<Vec<SuccessorEventRow>> {
+    let newest: Option<i64> = sqlx::query_scalar("SELECT max(blue_score) FROM successor_events").fetch_one(&mut *conn).await?;
+    let Some(newest) = newest else { return Ok(Vec::new()) };
+    let floor = u64::try_from(newest)?.saturating_sub(window);
     let rows = sqlx::query(
-        "SELECT block_hash, seq, blue_score, undo FROM successor_events WHERE blue_score >= $1 ORDER BY blue_score, block_hash, seq",
+        "SELECT * FROM (
+           SELECT block_hash, seq, blue_score, undo FROM successor_events WHERE blue_score >= $1
+           ORDER BY blue_score DESC, block_hash DESC, seq DESC
+           LIMIT $2
+         ) newest ORDER BY blue_score, block_hash, seq",
     )
-    .bind(i64::try_from(blue_score)?)
+    .bind(i64::try_from(floor)?)
+    .bind(cap.saturating_add(1))
     .fetch_all(conn)
     .await?;
-    rows.iter()
+    let mut out = rows
+        .iter()
         .map(|r| {
             Ok(SuccessorEventRow {
                 block_hash: r
@@ -363,5 +373,11 @@ pub async fn successor_events_from(conn: &mut PgConnection, blue_score: u64) -> 
                 undo: r.try_get("undo")?,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    if i64::try_from(out.len())? > cap
+        && let Some(oldest) = out.first().map(|e| e.blue_score)
+    {
+        out.retain(|e| e.blue_score != oldest);
+    }
+    Ok(out)
 }
