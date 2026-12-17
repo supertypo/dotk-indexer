@@ -1,6 +1,8 @@
 //! The successor registry's part of a snapshot: its gaps with their positions, its deeds, the
 //! live commits and the migration list, so an importer can make the root comparison.
 
+use std::collections::HashSet;
+
 use anyhow::{Context, Result, ensure};
 use dotk_core::state::OwnerType;
 use dotk_core::v2::{GapState, Leaf};
@@ -236,6 +238,7 @@ async fn import_pre_cutoff(conn: &mut PgConnection, section: &SuccessorSnapshot)
         ensure!(section.migration_list.is_none(), "the snapshot is below the cutoff but carries a migration list");
         db::set_var(conn, VAR_PRE_CUTOFF, "1").await?;
     }
+    let mut covered = HashSet::with_capacity(section.lifetimes.len());
     for l in &section.lifetimes {
         let owners = l
             .owners
@@ -243,10 +246,28 @@ async fn import_pre_cutoff(conn: &mut PgConnection, section: &SuccessorSnapshot)
             .map(|o| Ok(db::StoredOwner { owner_type: o.owner_type, owner: unhex32(&o.owner)?, txid: unhex32(&o.txid)? }))
             .collect::<Result<Vec<_>>>()
             .context("a lifetime in the snapshot")?;
-        db::write_stored_lifetime(conn, &unhex32(&l.key)?, &owners).await?;
+        let key = unhex32(&l.key)?;
+        covered.insert(key);
+        db::write_stored_lifetime(conn, &key, &owners).await?;
+    }
+    if section.pre_cutoff {
+        seed_lifetimes(conn, &covered).await?;
     }
     for e in &section.events {
         db::append_successor_event(conn, &unhex32(&e.block_hash)?, e.seq, e.blue_score, &e.undo).await?;
+    }
+    Ok(())
+}
+
+/// A name that the snapshot carries no lifetime for is key-held at the export, so its owner then is
+/// the seller of any contract that takes the name later.
+async fn seed_lifetimes(conn: &mut PgConnection, covered: &HashSet<[u8; 32]>) -> Result<()> {
+    for (key, row) in db::all_deeds(conn).await? {
+        if row.kind != RowKind::Active || covered.contains(&key) {
+            continue;
+        }
+        let (Some(owner_type), Some(owner)) = (row.owner_type, row.owner) else { continue };
+        db::write_stored_lifetime(conn, &key, &[db::StoredOwner { owner_type, owner, txid: [0; 32] }]).await?;
     }
     Ok(())
 }

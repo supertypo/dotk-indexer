@@ -728,6 +728,54 @@ async fn a_snapshot_taken_below_the_cutoff_still_builds_the_list() {
     hb.stop().await;
 }
 
+/// Both names are key-held at the export. `list` moves bob into a contract after the import, and
+/// the importer must still find bob's seller at the cutoff.
+async fn listed_after_a_pre_cutoff_import(name: &str, escrow: [u8; 32], list: impl FnOnce(&mut World) -> SimTx) {
+    let sellers = std::env::temp_dir().join(format!("dotk-sellers-{name}-{}.json", std::process::id()));
+    std::fs::write(&sellers, format!("[\"{}\"]", faster_hex::hex_string(&escrow))).unwrap();
+    let mut a = args();
+    a.migration_sellers = Some(sellers.clone());
+    let (ha, mut w) = standard_boot(&format!("{name}_a"), a.clone()).await;
+    let (s1, a1) = w.register("alice", &OWNER_A);
+    let (s2, a2) = w.register("bob", &OWNER_B);
+    mine(&ha, vec![s1, a1, s2, a2]).await;
+
+    let window = snapshot::export_event_window(ha.app.deployment.net_bps);
+    let snap = snapshot::export(&ha.app.backends.db, REGISTRY_COVENANT_ID, window, std::time::Duration::ZERO).await.unwrap();
+    let parsed: snapshot::Snapshot = serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
+    assert!(parsed.successor.as_ref().unwrap().pre_cutoff);
+
+    let pool_b = fresh_pool(&format!("{name}_b")).await;
+    db::migrate(&pool_b).await.unwrap();
+    let succ = Successor::load(&manifest_path(), Some(&sellers), "testnet-10", REGISTRY_COVENANT_ID).unwrap();
+    let (checkpoint, _) = snapshot::import_with(&pool_b, &parsed, &genesis_file(), Some(&succ)).await.unwrap();
+    let hb = Harness::boot(pool_b, ha.sim.clone(), a, checkpoint);
+    let late = list(&mut w);
+    mine(&hb, vec![late]).await;
+    hb.sim.advance_daa(manifest().0.params.cutoff_daa);
+    hb.sim.add_block(vec![]);
+    hb.wait_until("the migration list", || async { list_status(&hb).await.is_some() }).await;
+    std::fs::remove_file(&sellers).unwrap();
+    assert_eq!(list_status(&hb).await.as_deref(), Some("built"));
+    let mut conn = hb.app.backends.db.acquire().await.unwrap();
+    assert_eq!(db::migration_list(&mut conn).await.unwrap(), leaves(&NAMES), "bob goes back to his seller");
+    drop(conn);
+    ha.stop().await;
+    hb.stop().await;
+}
+
+#[tokio::test]
+async fn a_name_listed_in_escrow_after_a_pre_cutoff_import_goes_to_its_seller() {
+    let escrow = [0x5C; 32];
+    Box::pin(listed_after_a_pre_cutoff_import("succ_pre_cov", escrow, |w| w.transfer_to("bob", OwnerType::CovenantId, &escrow))).await;
+}
+
+#[tokio::test]
+async fn a_name_held_by_a_seller_contract_after_a_pre_cutoff_import_goes_to_its_seller() {
+    let escrow = [0x5B; 32];
+    Box::pin(listed_after_a_pre_cutoff_import("succ_pre_p2sh", escrow, |w| w.transfer_to_script("bob", &escrow))).await;
+}
+
 fn verdict(h: &Harness) -> dotk_indexer::successor::SuccessorVerdict {
     h.app.deployment.successor.as_ref().unwrap().status.read().unwrap().verdict.clone().unwrap()
 }
