@@ -250,8 +250,10 @@ fn derive(s: &Successor, block: &ChainBlock, tx: &AcceptedTx) -> Result<Writes> 
         RegistryOp::Transfer { spent, new_owner_type, new_owner } => {
             let deed = DeedState { owner_type: new_owner_type, owner: new_owner, ..spent };
             let value = output(tx, 0, &deed_spk(s, &deed)?, "deed")?;
-            if new_owner_type != OwnerType::CovenantId {
+            if cards::verify_owner_kept(Some((spent.owner_type, spent.owner)), &deed).is_ok() {
                 w.card = card_mint(tx, &spent.key);
+            } else if matches!(cards::decode_payload(&tx.payload), Ok(Some(_))) {
+                log::warn!("successor transfer {} to another owner declares a card, ignored", hex32(&tx.txid));
             }
             let row = active_row(&deed, (tx.txid, 0), value, None)?;
             w.history = Some((HistoryOp::Transfer, spent.key, Some(row.clone())));

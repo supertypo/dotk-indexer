@@ -2,13 +2,14 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use axum::http::StatusCode;
+use dotk_core::cards;
 use dotk_core::registry::KEY_MAX;
 use dotk_core::state::{DeedState, OwnerType};
 use dotk_core::v2::commit::{CommitPayload, commitment, funder_hash, owner_spk};
 use dotk_core::v2::{CommitState, GapState, GenesisFile, Leaf, Templates, merkle};
 use dotk_indexer::config::CliArgs;
 use dotk_indexer::db;
-use dotk_indexer::model::{HistoryOp, Registry};
+use dotk_indexer::model::{CardChange, HistoryOp, Registry};
 use dotk_indexer::snapshot;
 use dotk_indexer::successor::Successor;
 
@@ -180,17 +181,28 @@ impl Succ {
     }
 
     fn transfer(&mut self, name: &str, new_owner: &[u8; 32]) -> SimTx {
+        self.transfer_as(name, OwnerType::Pubkey, new_owner, None)
+    }
+
+    /// A card, when given, sits at output 1 and its spender is `new_owner`.
+    fn transfer_as(&mut self, name: &str, owner_type: OwnerType, new_owner: &[u8; 32], card: Option<&cards::Records>) -> SimTx {
         let key = dotk_core::key_of(name);
         let (d, ptx, pi) = *self.deeds.iter().find(|(d, ..)| d.key == key).unwrap();
-        let next = DeedState { owner_type: OwnerType::Pubkey, owner: *new_owner, ..d };
+        let next = DeedState { owner_type, owner: *new_owner, ..d };
         let txid = self.txid();
-        let tx = SimTx {
+        let mut tx = SimTx {
             txid,
-            sig_scripts: vec![t().transfer_sig_script(&d, OwnerType::Pubkey as u8, new_owner, 0, None).unwrap()],
+            sig_scripts: vec![t().transfer_sig_script(&d, owner_type as u8, new_owner, 0, None).unwrap()],
             inputs: vec![(ptx, pi, 0)],
             outputs: vec![Self::deed_out(&next)],
             payload: vec![],
         };
+        if let Some(records) = card {
+            let blob = cards::encode_records(records).unwrap();
+            let state = cards::CardState::new(key, cards::records_of(&blob), OwnerType::Pubkey, *new_owner).unwrap();
+            tx.outputs.push(SimOut { value: cards::CARD_VALUE, spk: state.spk(), covenant_id: None });
+            tx.payload = cards::encode_payload(Some(&cards::CardMint { state, blob })).unwrap();
+        }
         self.put(txid, &[(0, None, Some(next))]);
         tx
     }
@@ -461,8 +473,8 @@ async fn after_the_switchover_the_gateway_resolves_in_the_successor() {
         let (s, a) = w.register(n, &o);
         h.sim.add_block(vec![s, a]);
     }
-    let mut records = dotk_core::cards::Records::new();
-    records.insert("url".into(), dotk_core::cards::RecordValue::Text("https://old.example".into()));
+    let mut records = cards::Records::new();
+    records.insert("url".into(), cards::RecordValue::Text("https://old.example".into()));
     h.sim.add_block(vec![w.transfer_with_card("alice", &OWNER_A, &records, &OWNER_A)]);
     h.sim.advance_daa(manifest().0.params.cutoff_daa);
     h.sim.add_block(vec![]);
@@ -612,6 +624,53 @@ async fn the_history_spans_both_registries() {
     assert_eq!(v["complete"], true, "{v}");
     assert_eq!(v["entries"][0]["registry"], id());
     assert_eq!(v["entries"][1]["op"], "migrate");
+    h.stop().await;
+}
+
+async fn live_successor_card(h: &Harness, key: &[u8; 32]) -> Option<[u8; 32]> {
+    let mut conn = h.app.backends.db.acquire().await.unwrap();
+    db::live_card_by_key_in(&mut conn, Registry::Successor, key).await.unwrap().map(|c| c.card.txid)
+}
+
+async fn last_card_change(h: &Harness, key: &[u8; 32]) -> Option<(HistoryOp, CardChange)> {
+    h.history(key).await.last().map(|r| (r.op, r.card))
+}
+
+/// Rule 6 in the successor: a save mints, and a gift, a move into escrow and a buy out of it mint
+/// nothing, whoever chose their output 1.
+#[tokio::test]
+async fn a_successor_card_counts_only_where_the_transfer_kept_the_owner() {
+    let (h, _w) = past_cutoff("succ_card_owner").await;
+    let mut s = switched(&h).await;
+    let alice = dotk_core::key_of("alice");
+    let mut records = cards::Records::new();
+    records.insert("url".into(), cards::RecordValue::Text("https://alice.example".into()));
+
+    let saved = s.transfer_as("alice", OwnerType::Pubkey, &OWNER_A, Some(&records));
+    mine(&h, vec![saved.clone()]).await;
+    h.wait_until("the save's card", || async { live_successor_card(&h, &alice).await == Some(saved.txid) }).await;
+    assert_eq!(last_card_change(&h, &alice).await, Some((HistoryOp::Transfer, CardChange::Set)));
+
+    let gift = s.transfer_as("alice", OwnerType::Pubkey, &OWNER_B, Some(&records));
+    mine(&h, vec![gift]).await;
+    h.wait_until("the gift", || async { h.history(&alice).await.len() == 5 }).await;
+    assert_eq!(live_successor_card(&h, &alice).await, None, "a card beside a gift is not stored");
+    assert_eq!(last_card_change(&h, &alice).await, Some((HistoryOp::Transfer, CardChange::Deleted)));
+
+    let escrow = [0x42u8; 32];
+    mine(&h, vec![s.transfer_as("alice", OwnerType::CovenantId, &escrow, Some(&records))]).await;
+    let buy = s.transfer_as("alice", OwnerType::Pubkey, &OWNER_A, Some(&records));
+    mine(&h, vec![buy]).await;
+    h.wait_until("the buy", || async { h.history(&alice).await.len() == 7 }).await;
+    assert_eq!(live_successor_card(&h, &alice).await, None, "a card beside a buy is not stored");
+    assert_eq!(last_card_change(&h, &alice).await, Some((HistoryOp::Transfer, CardChange::None)));
+    let mut conn = h.app.backends.db.acquire().await.unwrap();
+    assert_eq!(db::all_cards(&mut conn).await.unwrap().len(), 1, "only the save's card is a row");
+    drop(conn);
+    assert!(h.selftest_now().await.proven);
+    let (status, _, v) = Web::new(&h).get_json("/v1/names/alice").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(v["card"].is_null(), "{v}");
     h.stop().await;
 }
 

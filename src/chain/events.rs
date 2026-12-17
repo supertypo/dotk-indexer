@@ -81,8 +81,9 @@ struct Change {
     new: Option<DeedRow>,
     gaps: Vec<GapWrite>,
     history_op: HistoryOp,
-    /// A name in escrow carries no records, so a card beside a covenant-id owner is not one.
-    into_escrow: bool,
+    /// Rule 6: only a transfer that keeps the owner mints a card. A buy, a gift and a move into or
+    /// out of escrow carry none that counts.
+    owner_kept: bool,
     is_evict: bool,
 }
 
@@ -188,7 +189,7 @@ fn derive_change(params: &Params, block: &ChainBlock, tx: &AcceptedTx, op: Regis
         RegistryOp::Release { .. } => HistoryOp::Release,
         RegistryOp::Evict { .. } => HistoryOp::Evict,
     };
-    let into_escrow = matches!(op, RegistryOp::Transfer { new_owner_type: dotk_core::OwnerType::CovenantId, .. });
+    let owner_kept = owner_kept(&op);
     let (key, new, gaps) = match op {
         RegistryOp::Split { gap, new_key, claim } => (
             new_key,
@@ -215,7 +216,13 @@ fn derive_change(params: &Params, block: &ChainBlock, tx: &AcceptedTx, op: Regis
             vec![GapWrite { lo: pred.lo, new: Some(GapRow::observed(succ.hi, outpoint(0))) }, GapWrite { lo: dying.key, new: None }],
         ),
     };
-    Some(Change { key, new, gaps, history_op, into_escrow, is_evict })
+    Some(Change { key, new, gaps, history_op, owner_kept, is_evict })
+}
+
+fn owner_kept(op: &RegistryOp) -> bool {
+    let RegistryOp::Transfer { spent, new_owner_type, new_owner } = op else { return false };
+    let next = dotk_core::DeedState { owner_type: *new_owner_type, owner: *new_owner, ..*spent };
+    cards::verify_owner_kept(Some((spent.owner_type, spent.owner)), &next).is_ok()
 }
 
 /// `swept_at` is compared, not read as a flag, because the probe stamps the node's tip, which is
@@ -255,12 +262,12 @@ struct CardWrites {
 async fn write_cards(conn: &mut PgConnection, block: &ChainBlock, tx: &AcceptedTx, change: &Change) -> Result<CardWrites> {
     let (mut marks, swept_live) = mark_sweeps(conn, block, tx).await?;
     let mut minted = false;
-    if matches!(change.history_op, HistoryOp::Transfer) && !change.into_escrow {
+    if matches!(change.history_op, HistoryOp::Transfer) && change.owner_kept {
         let mint = insert_mint(conn, tx, &change.key).await?;
         minted = mint.minted;
         marks.extend(mint.mark);
-    } else if change.into_escrow && !tx.payload.is_empty() {
-        log::warn!("transfer {} into escrow declares a card, ignored", hex32(&tx.txid));
+    } else if matches!(change.history_op, HistoryOp::Transfer) && matches!(cards::decode_payload(&tx.payload), Ok(Some(_))) {
+        log::warn!("transfer {} to another owner declares a card, ignored", hex32(&tx.txid));
     }
     Ok(CardWrites { marks, swept_live, minted })
 }

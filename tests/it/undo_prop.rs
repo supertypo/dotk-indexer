@@ -76,6 +76,9 @@ impl Driver {
         let to = curve_owner(rng.next().to_le_bytes()[0]);
         if rng.below(2) == 0 {
             let records = records_named(&name);
+            // A save keeps the owner. A card beside a gift is one the indexer must ignore.
+            let owner = self.world.deed(&dotk_core::key_of(&name)).state.owner;
+            let to = if rng.below(4) == 0 { to } else { owner };
             return Some(self.world.transfer_with_card(&name, &to, &records, &to));
         }
         Some(self.world.transfer(&name, &to))

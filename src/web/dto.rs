@@ -37,7 +37,8 @@ pub(super) struct NameResponse {
 /// The indexer proves nothing about a card. A reader proves one against its own node: a live
 /// UTXO sits at `cardAddress`, that UTXO is output 1 of the transaction that created the deed's
 /// current UTXO, `blob` hashes to `recordsHash`, and `blob` is at most 16 KiB. The indexer checks
-/// the last two before it serves a card.
+/// the last two before it serves a card. It also serves only a card whose transaction kept the
+/// deed's owner, which no node can show a reader.
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct CardOut {

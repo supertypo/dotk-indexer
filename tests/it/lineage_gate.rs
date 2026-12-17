@@ -87,15 +87,15 @@ async fn a_sweep_beside_a_fingerprint_mention_is_still_marked() {
     h.sim.add_block(vec![split, activate]);
     let mut records = Records::new();
     records.insert("url".into(), RecordValue::Text("https://example.com".into()));
-    h.sim.add_block(vec![w.transfer_with_card("alice", &OWNER_B, &records, &OWNER_B)]);
+    h.sim.add_block(vec![w.transfer_with_card("alice", &OWNER_A, &records, &OWNER_A)]);
     h.wait_until("a card row", || async {
         let mut conn = h.app.backends.db.acquire().await.unwrap();
         !db::all_cards(&mut conn).await.unwrap().is_empty()
     })
     .await;
-    assert_eq!(h.deed_row(&key).await.unwrap().owner, Some(OWNER_B));
+    assert_eq!(h.deed_row(&key).await.unwrap().owner, Some(OWNER_A));
 
-    let mut sweep = w.sweep_cards(&OWNER_B);
+    let mut sweep = w.sweep_cards(&OWNER_A);
     sweep.sig_scripts.insert(0, spoof_script(&h));
     sweep.inputs.insert(0, ([0xAF; 32], 0, 0));
     sweep.outputs[0].value += CARD_VALUE;

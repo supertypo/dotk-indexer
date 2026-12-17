@@ -422,3 +422,72 @@ async fn the_history_feed_migration_upgrades_a_database_that_1_0_0_filled() {
     assert_eq!(page.rows[0].row.payload, None, "an old row has no payload");
     assert!(!page.epoch.is_empty(), "the upgrade writes an epoch");
 }
+
+/// An activate to A, a save by A, a gift to B with a card that a sweep then spends, a gift to C
+/// with a card, a gift to D with a card, and a transfer by D to itself without one, as an indexer
+/// without rule 6 wrote them. Transaction `n` is `[n; 32]`.
+async fn seed_cards_beside_owner_changes(pool: &sqlx::PgPool, key: &[u8; 32]) {
+    for (op, change, n, owner) in [
+        (HistoryOp::Activate, 0i16, 1u8, 0xau8),
+        (HistoryOp::Transfer, 1, 2, 0xa),
+        (HistoryOp::Transfer, 2, 3, 0xb),
+        (HistoryOp::Sweep, 3, 4, 0xb),
+        (HistoryOp::Transfer, 1, 5, 0xc),
+        (HistoryOp::Transfer, 2, 6, 0xd),
+        (HistoryOp::Transfer, 3, 7, 0xd),
+    ] {
+        sqlx::query(
+            "INSERT INTO history (key, op, card, seq, blue_score, daa_score, block_time, block_hash, txid, state) \
+             VALUES ($1, $2, $3, 0, $4, $4, $4, $5, $5, ROW(0, 'alice', 0, $6, NULL, $5, 0, 100, NULL)::deed_state)",
+        )
+        .bind(&key[..])
+        .bind(op as i16)
+        .bind(change)
+        .bind(i64::from(n))
+        .bind(vec![n; 32])
+        .bind(vec![owner; 32])
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    for (n, swept) in [(2u8, 3i64), (3, 4), (5, 6), (6, 7)] {
+        sqlx::query(
+            "INSERT INTO cards (txid, idx, key, records, spender_type, spender, blob, value, swept_at) \
+             VALUES ($1, 1, $2, $1, 0, $1, $1, 1, $3)",
+        )
+        .bind(vec![n; 32])
+        .bind(&key[..])
+        .bind(swept)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+/// Rule 6 on a database that an indexer filled before the rule. A card beside a move to another
+/// owner leaves the cards table, and history states what each event did to the records.
+#[tokio::test]
+async fn the_rule_6_migration_drops_cards_beside_an_owner_change_and_restates_their_history() {
+    let pool = fresh_pool("rule_6_upgrade").await;
+    let mut before = sqlx::migrate!("./migrations");
+    before.migrations = std::borrow::Cow::Owned(before.migrations.iter().filter(|m| m.version <= 3).cloned().collect());
+    before.run(&pool).await.unwrap();
+    seed_cards_beside_owner_changes(&pool, &[1u8; 32]).await;
+
+    dotk_indexer::db::migrate(&pool).await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    let kept: Vec<Vec<u8>> = sqlx::query_scalar("SELECT txid FROM cards ORDER BY txid").fetch_all(&mut *conn).await.unwrap();
+    assert_eq!(kept, vec![vec![2u8; 32]], "only the save's card stays");
+    let rows: Vec<(i16, i16, Vec<u8>)> =
+        sqlx::query_as("SELECT op, card, txid FROM history ORDER BY id").fetch_all(&mut *conn).await.unwrap();
+    let want = [
+        (HistoryOp::Activate, 0, 1u8),
+        (HistoryOp::Transfer, 1, 2),
+        (HistoryOp::Transfer, 3, 3),
+        (HistoryOp::Transfer, 0, 5),
+        (HistoryOp::Transfer, 0, 6),
+        (HistoryOp::Transfer, 0, 7),
+    ];
+    let want: Vec<(i16, i16, Vec<u8>)> = want.iter().map(|&(op, card, n)| (op as i16, card, vec![n; 32])).collect();
+    assert_eq!(rows, want, "the sweep of an ignored card is no event of the name, and no ignored card is set or updated");
+}
