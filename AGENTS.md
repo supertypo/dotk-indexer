@@ -35,8 +35,6 @@ indexer is and how to run it.
   that must already be running.
 - A test that runs a self-test must be the only thing that runs one. The test setup therefore
   leaves the self-test task out, and a test that needs it opts in.
-- The evictor pays fees only through the `dotk-core` assembler, whose `MAX_FEE_SOMPI` ceiling
-  binds every transaction. It never submits an evict that costs more than its bounty.
 - `genesis/*.json` are the generated manifests of the deployments. Never edit them by hand.
 - The status page and the gateway pages are self-contained HTML with no third-party asset. Keep
   their credit footer.

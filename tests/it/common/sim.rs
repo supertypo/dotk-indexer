@@ -1,12 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use kaspa_addresses::{Address, Prefix, Version as AddrVersion};
-use kaspa_consensus_core::tx::Transaction;
 
 use dotk_indexer::chain::{AcceptedTx, ChainBlock, VccResponse};
 use dotk_indexer::chain::{DagInfo, Kaspad, Node, Unresumable, UtxoHit};
@@ -64,14 +63,10 @@ struct SimState {
     blocks: HashMap<[u8; 32], SimBlock>,
     canonical: Vec<[u8; 32]>,
     utxos: HashMap<([u8; 32], u32), SimUtxo>,
-    mempool: Vec<SimTx>,
     report_covenant_ids: bool,
     virtual_daa: u64,
     next_hash: u64,
     prefix: Prefix,
-    submitted: Vec<[u8; 32]>,
-    /// A tick that declines submits nothing, so this shows what it reached.
-    queried: HashSet<String>,
     utxo_calls: usize,
     fail_utxos_after: Option<usize>,
     answer_empty: bool,
@@ -81,7 +76,6 @@ struct SimState {
     polls: Vec<(Duration, bool)>,
     utxo_hook: Option<(usize, UtxoHook)>,
     addr_hook: Option<(String, UtxoHook)>,
-    feerate: f64,
     probe_sink_lag: u64,
     pins: usize,
 }
@@ -108,13 +102,10 @@ impl SimKaspad {
             blocks: HashMap::new(),
             canonical: Vec::new(),
             utxos: HashMap::new(),
-            mempool: Vec::new(),
             report_covenant_ids: true,
             virtual_daa: 100,
             next_hash: 1,
             prefix,
-            submitted: Vec::new(),
-            queried: HashSet::new(),
             utxo_calls: 0,
             fail_utxos_after: None,
             answer_empty: false,
@@ -123,7 +114,6 @@ impl SimKaspad {
             polls: Vec::new(),
             utxo_hook: None,
             addr_hook: None,
-            feerate: 1.0,
             probe_sink_lag: 0,
             pins: 0,
         };
@@ -150,8 +140,7 @@ impl SimKaspad {
         }
     }
 
-    fn append(st: &mut SimState, mut txs: Vec<SimTx>) -> [u8; 32] {
-        txs.append(&mut st.mempool);
+    fn append(st: &mut SimState, txs: Vec<SimTx>) -> [u8; 32] {
         st.virtual_daa += 1;
         let parent = st.canonical.last().copied().unwrap_or([0u8; 32]);
         let blue = st.canonical.last().map_or(1, |h| st.blocks[h].blue + 1);
@@ -165,7 +154,6 @@ impl SimKaspad {
         hash
     }
 
-    /// The block also mines the mempool.
     pub(crate) fn add_block(&self, txs: Vec<SimTx>) -> [u8; 32] {
         Self::append(&mut self.state.lock().unwrap(), txs)
     }
@@ -212,14 +200,13 @@ impl SimKaspad {
         self.state.lock().unwrap().virtual_daa += n;
     }
 
-    /// Resets what `was_queried`, `utxo_calls` and the call hooks count.
-    pub(crate) fn clear_queried(&self) {
+    /// Resets what `utxo_calls` and the call hooks count.
+    pub(crate) fn reset_utxo_calls(&self) {
         let mut st = self.state.lock().unwrap();
-        st.queried.clear();
         st.utxo_calls = 0;
     }
 
-    /// Runs `hook` once, after call `n` since the last [`SimKaspad::clear_queried`] has its answer
+    /// Runs `hook` once, after call `n` since the last [`SimKaspad::reset_utxo_calls`] has its answer
     /// and before the caller receives it.
     pub(crate) fn after_utxo_calls<F, Fut>(&self, n: usize, hook: F)
     where
@@ -240,10 +227,6 @@ impl SimKaspad {
     }
 
     /// In sompi per gram.
-    pub(crate) fn set_feerate(&self, feerate: f64) {
-        self.state.lock().unwrap().feerate = feerate;
-    }
-
     pub(crate) fn lag_polls(&self, n: usize) {
         self.state.lock().unwrap().lagging_polls = n;
     }
@@ -287,28 +270,6 @@ impl SimKaspad {
 
     pub(crate) fn utxo_calls(&self) -> usize {
         self.state.lock().unwrap().utxo_calls
-    }
-
-    pub(crate) fn was_queried(&self, addr: &Address) -> bool {
-        self.state.lock().unwrap().queried.contains(&addr.to_string())
-    }
-
-    pub(crate) fn submitted_count(&self) -> usize {
-        self.state.lock().unwrap().submitted.len()
-    }
-
-    pub(crate) fn submitted_sig_scripts(&self) -> Vec<Vec<Vec<u8>>> {
-        let st = self.state.lock().unwrap();
-        st.submitted
-            .iter()
-            .filter_map(|txid| {
-                st.mempool
-                    .iter()
-                    .chain(st.canonical.iter().flat_map(|h| st.blocks[h].txs.iter()))
-                    .find(|t| &t.txid == txid)
-                    .map(|t| t.sig_scripts.clone())
-            })
-            .collect()
     }
 }
 
@@ -377,7 +338,6 @@ impl Kaspad for SimKaspad {
         let (hits, hook, addr_hook) = {
             let mut st = self.state.lock().unwrap();
             st.utxo_calls += 1;
-            st.queried.extend(addrs.iter().map(ToString::to_string));
             if st.fail_utxos_after.is_some_and(|n| st.utxo_calls > n) {
                 anyhow::bail!("simulated node failure answering utxos_by_addresses call {}", st.utxo_calls);
             }
@@ -424,52 +384,27 @@ impl Kaspad for SimKaspad {
         Ok(st.blocks[st.canonical.last().unwrap()].blue)
     }
 
-    async fn market(&self) -> dotk_core::fees::Market {
-        self.state.lock().unwrap().feerate.into()
-    }
-
     async fn pin<'a>(&'a self) -> Result<Box<dyn Node + 'a>> {
         self.state.lock().unwrap().pins += 1;
         Ok(Box::new(SimNode(self)))
     }
+}
 
-    async fn submit(&self, tx: &Transaction) -> Result<String> {
-        let mut st = self.state.lock().unwrap();
-        let mut inputs = Vec::new();
-        for input in &tx.inputs {
-            let key = (input.previous_outpoint.transaction_id.as_bytes(), input.previous_outpoint.index);
-            let Some(u) = st.utxos.get(&key) else {
-                return Err(anyhow!("orphan: missing outpoint {}", input.previous_outpoint));
-            };
-            if input.sequence > 0 && u.daa + input.sequence > st.virtual_daa {
-                return Err(anyhow!("immature: sequence lock not satisfied"));
+pub(crate) type TxQueue = Arc<Mutex<VecDeque<SimTx>>>;
+
+/// Mines one queued transaction after each probe of `addr`, so the chain moves under every attempt.
+pub(crate) fn mine_after_query(sim: &Arc<SimKaspad>, queue: TxQueue, addr: Address) {
+    let key = addr.clone();
+    sim.after_query_of(&key, {
+        let sim = sim.clone();
+        move || async move {
+            let next = queue.lock().unwrap().pop_front();
+            if let Some(tx) = next {
+                sim.add_block(vec![tx]);
+                mine_after_query(&sim, queue, addr);
             }
-            inputs.push((key.0, key.1, input.sequence));
         }
-        let sim_tx = SimTx {
-            txid: tx.id().as_bytes(),
-            sig_scripts: tx.inputs.iter().map(|i| i.signature_script.clone()).collect(),
-            inputs,
-            outputs: tx
-                .outputs
-                .iter()
-                .map(|o| SimOut {
-                    value: o.value,
-                    spk: o.script_public_key.script().to_vec(),
-                    covenant_id: o.covenant.as_ref().map(|c| c.covenant_id.to_string()),
-                })
-                .collect(),
-            payload: tx.payload.clone(),
-        };
-        let txid = faster_hex::hex_string(&sim_tx.txid);
-        // The mempool takes the outpoints at once, and the next block mines the transaction.
-        for (t, i, _) in &sim_tx.inputs {
-            st.utxos.remove(&(*t, *i));
-        }
-        st.submitted.push(sim_tx.txid);
-        st.mempool.push(sim_tx);
-        Ok(txid)
-    }
+    });
 }
 
 struct SimNode<'a>(&'a SimKaspad);

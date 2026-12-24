@@ -188,9 +188,11 @@ async fn a_name_lookup_serves_the_owner_and_answers_404_400_and_cors() {
     assert_eq!(v["owner"], faster_hex::hex_string(&OWNER_A).as_str());
     assert!(v["deedAddress"].as_str().unwrap().starts_with("kaspatest:"));
 
-    let (status, cache, _) = web.get("/v1/names/unregistered").await;
+    let (status, cache, body) = web.get("/v1/names/unregistered").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(cache, "no-store", "errors are never edge-cached");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["registryCovenantId"], REGISTRY_COVENANT_ID, "an absent name names the registry it is absent from");
     let (status, _, _) = web.get("/v1/names/not_valid!").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "syntactically invalid is 400, not 404");
 
@@ -432,7 +434,7 @@ async fn a_pending_key_names_no_owner_and_an_owner_unknown_key_keeps_its_flanks(
         "a PENDING deed sits at an address too: status is one of the five fields it hashes from"
     );
     assert_eq!(v["deed"]["outpointIndex"], 2, "the newborn deed an evict spends");
-    assert!(v["deed"]["acceptedDaa"].is_number(), "the evictor's maturity clock");
+    assert!(v["deed"]["acceptedDaa"].is_number(), "the eviction clock");
     assert!(v["neighbours"]["predecessor"].is_object() && v["neighbours"]["successor"].is_object());
 
     // `ownerUnknown` has no on-chain state, so no deed is served, but the key keeps its flanks.

@@ -11,7 +11,7 @@ use sqlx::PgConnection;
 use crate::chain::{AcceptedTx, ChainBlock};
 use crate::convert::hex32;
 use crate::db::{self, GapImage};
-use crate::model::{CardChange, CardMark, CardRow, DeedRow, GapRow, HistoryOp, HistoryRow, RowKind};
+use crate::model::{CardChange, CardMark, CardRow, DeedRow, GapRow, HistoryOp, HistoryRow, Registry, RowKind};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ApplyOutcome {
@@ -81,8 +81,9 @@ struct Change {
     new: Option<DeedRow>,
     gaps: Vec<GapWrite>,
     history_op: HistoryOp,
-    /// A name in escrow carries no records, so a card beside a covenant-id owner is not one.
-    into_escrow: bool,
+    /// Rule 6: only a transfer that keeps the owner mints a card. A buy, a gift and a move into or
+    /// out of escrow carry none that counts.
+    owner_kept: bool,
     is_evict: bool,
 }
 
@@ -188,7 +189,7 @@ fn derive_change(params: &Params, block: &ChainBlock, tx: &AcceptedTx, op: Regis
         RegistryOp::Release { .. } => HistoryOp::Release,
         RegistryOp::Evict { .. } => HistoryOp::Evict,
     };
-    let into_escrow = matches!(op, RegistryOp::Transfer { new_owner_type: dotk_core::OwnerType::CovenantId, .. });
+    let owner_kept = owner_kept(&op, &tx.sig_scripts);
     let (key, new, gaps) = match op {
         RegistryOp::Split { gap, new_key, claim } => (
             new_key,
@@ -215,7 +216,17 @@ fn derive_change(params: &Params, block: &ChainBlock, tx: &AcceptedTx, op: Regis
             vec![GapWrite { lo: pred.lo, new: Some(GapRow::observed(succ.hi, outpoint(0))) }, GapWrite { lo: dying.key, new: None }],
         ),
     };
-    Some(Change { key, new, gaps, history_op, into_escrow, is_evict })
+    Some(Change { key, new, gaps, history_op, owner_kept, is_evict })
+}
+
+fn owner_kept(op: &RegistryOp, sig_scripts: &[Vec<u8>]) -> bool {
+    let RegistryOp::Transfer { spent, new_owner_type, new_owner } = op else { return false };
+    // A name that a covenant holds carries no records.
+    if *new_owner_type == dotk_core::OwnerType::CovenantId {
+        return false;
+    }
+    let next = dotk_core::DeedState { owner_type: *new_owner_type, owner: *new_owner, ..*spent };
+    cards::verify_mint_tx(Some((spent.owner_type, spent.owner)), &next, sig_scripts).is_ok()
 }
 
 /// `swept_at` is compared, not read as a flag, because the probe stamps the node's tip, which is
@@ -255,12 +266,12 @@ struct CardWrites {
 async fn write_cards(conn: &mut PgConnection, block: &ChainBlock, tx: &AcceptedTx, change: &Change) -> Result<CardWrites> {
     let (mut marks, swept_live) = mark_sweeps(conn, block, tx).await?;
     let mut minted = false;
-    if matches!(change.history_op, HistoryOp::Transfer) && !change.into_escrow {
+    if matches!(change.history_op, HistoryOp::Transfer) && change.owner_kept {
         let mint = insert_mint(conn, tx, &change.key).await?;
         minted = mint.minted;
         marks.extend(mint.mark);
-    } else if change.into_escrow && !tx.payload.is_empty() {
-        log::warn!("transfer {} into escrow declares a card, ignored", hex32(&tx.txid));
+    } else if matches!(change.history_op, HistoryOp::Transfer) && matches!(cards::decode_payload(&tx.payload), Ok(Some(_))) {
+        log::warn!("transfer {} declares a card that rule 6 refuses, ignored", hex32(&tx.txid));
     }
     Ok(CardWrites { marks, swept_live, minted })
 }
@@ -344,6 +355,7 @@ async fn insert_mint(conn: &mut PgConnection, tx: &AcceptedTx, key: &[u8; 32]) -
 struct SweptLive {
     key: [u8; 32],
     deed: DeedRow,
+    registry: Registry,
 }
 
 /// Mark swept every card this transaction spends. A mark already there is the probe's or an
@@ -362,12 +374,17 @@ async fn mark_sweeps(conn: &mut PgConnection, block: &ChainBlock, tx: &AcceptedT
         let Some(card) = db::get_card(conn, &txid, idx).await? else { continue };
         db::set_card_swept(conn, &txid, idx, Some(block.blue_score)).await?;
         marks.push(CardMark { txid, idx, existed: true, swept_at: card.swept_at });
-        if idx == 1
-            && let Some(deed) = db::get_deed(conn, &card.state.key).await?
-            && deed.kind == RowKind::Active
-            && deed.outpoint_txid == Some(txid)
-        {
-            live.push(SweptLive { key: card.state.key, deed });
+        if idx != 1 {
+            continue;
+        }
+        let key = card.state.key;
+        for registry in [Registry::Predecessor, Registry::Successor] {
+            let Some(deed) = db::get_deed_in(conn, registry, &key).await? else { continue };
+            // A transaction that moves the successor's deed records the change in that deed's own entry.
+            let moved = registry == Registry::Successor && deed.outpoint_index.is_some_and(|i| tx.spent.contains(&(txid, i)));
+            if deed.kind == RowKind::Active && deed.outpoint_txid == Some(txid) && !moved {
+                live.push(SweptLive { key, deed, registry });
+            }
         }
     }
     Ok((marks, live))
@@ -387,7 +404,8 @@ async fn append_sweep_history(
         if Some(card.key) == skip {
             continue;
         }
-        let row = history_row(block, tx, seq, card.key, HistoryOp::Sweep, Some(card.deed.clone()), CardChange::Deleted);
+        let mut row = history_row(block, tx, seq, card.key, HistoryOp::Sweep, Some(card.deed.clone()), CardChange::Deleted);
+        row.registry = card.registry;
         db::append_history(conn, &row).await?;
     }
     Ok(())
@@ -429,6 +447,7 @@ fn history_row(
 ) -> HistoryRow {
     HistoryRow {
         key,
+        registry: Registry::Predecessor,
         op,
         card,
         seq,

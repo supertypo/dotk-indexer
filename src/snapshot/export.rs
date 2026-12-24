@@ -56,6 +56,7 @@ pub(crate) async fn export_rows(
     let deeds = db::all_deeds(&mut tx).await?;
     let cards = db::unswept_cards(&mut tx).await?;
     let events = resume_events(&mut tx, resume_window).await?;
+    let successor = super::successor::export(&mut tx, resume_window).await?;
     tx.commit().await?;
     let export = Snapshot {
         proven: false,
@@ -67,6 +68,7 @@ pub(crate) async fn export_rows(
         deeds: deeds.iter().map(ExportDeed::from).collect(),
         cards: cards.iter().map(ExportCard::from).collect(),
         events: events.iter().map(ExportEvent::from).collect(),
+        successor,
     };
     Ok((export, deeds))
 }

@@ -16,6 +16,7 @@ use super::pages::{LOGO_SVG, html};
 use crate::app::App;
 use crate::audit::{NameLookup, look_up_name};
 use crate::db;
+use crate::model::Registry;
 
 const GATEWAY_PAGE: &str = include_str!("../gateway.html");
 /// The page inlines its logo and runs no script.
@@ -53,14 +54,24 @@ async fn answer(app: &App, label: &str) -> Response {
         Ok(c) => c,
         Err(e) => return internal("acquiring a connection for the gateway", e).into_response(),
     };
-    let key = match look_up_name(&app.verdict, &mut conn, label).await {
-        Ok(NameLookup::Active(key, _)) => key,
-        Ok(NameLookup::Held) => return page(app, StatusCode::NOT_FOUND, Page::Held, label),
-        Ok(NameLookup::Unproven) => return page(app, StatusCode::SERVICE_UNAVAILABLE, Page::Unproven, label),
-        Ok(NameLookup::Free) => return page(app, StatusCode::NOT_FOUND, Page::Free, label),
-        Err(e) => return internal("looking a name up for the gateway", e).into_response(),
+    let (reg, key) = match app.deployment.current_successor() {
+        Some(s) if s.proven().is_none_or(|w| w.withholds_deed(&dotk_core::key_of(label))) => {
+            return page(app, StatusCode::SERVICE_UNAVAILABLE, Page::Unproven, label);
+        }
+        Some(_) => match db::deed_by_name_in(&mut conn, Registry::Successor, label).await {
+            Ok(Some((key, _))) => (Registry::Successor, key),
+            Ok(None) => return page(app, StatusCode::NOT_FOUND, Page::Free, label),
+            Err(e) => return internal("looking a name up for the gateway", e).into_response(),
+        },
+        None => match look_up_name(&app.verdict, &mut conn, label).await {
+            Ok(NameLookup::Active(key, _)) => (Registry::Predecessor, key),
+            Ok(NameLookup::Held) => return page(app, StatusCode::NOT_FOUND, Page::Held, label),
+            Ok(NameLookup::Unproven) => return page(app, StatusCode::SERVICE_UNAVAILABLE, Page::Unproven, label),
+            Ok(NameLookup::Free) => return page(app, StatusCode::NOT_FOUND, Page::Free, label),
+            Err(e) => return internal("looking a name up for the gateway", e).into_response(),
+        },
     };
-    let target = match db::live_card_by_key(&mut conn, &key).await {
+    let target = match db::live_card_by_key_in(&mut conn, reg, &key).await {
         Ok(hit) => hit.and_then(|h| cards::decode_records(&h.card.blob).ok()).and_then(|r| url_of(&r)),
         Err(e) => return internal("reading a name's card for the gateway", e).into_response(),
     };

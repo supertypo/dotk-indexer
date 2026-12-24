@@ -13,7 +13,7 @@ use crate::chain::{self, Kaspad, PooledKaspad};
 use crate::config::{self, CliArgs};
 use crate::convert::unhex32;
 use crate::identity::Identity;
-use crate::{audit, db, evictor, identity, snapshot, web};
+use crate::{audit, db, identity, snapshot, web};
 
 /// `genesis_raw` is the manifest as `/genesis` serves it.
 pub async fn run(args: CliArgs, genesis: GenesisFile, genesis_raw: Bytes) -> Result<()> {
@@ -21,17 +21,25 @@ pub async fn run(args: CliArgs, genesis: GenesisFile, genesis_raw: Bytes) -> Res
     log::info!("{} {}", env!("CARGO_PKG_NAME"), config::VERSION);
     let signals = spawn_signal_handler()?;
     let prefix = dotk_core::address::prefix_for(&args.network)?;
-    check_evictor_wallet(&args, prefix)?;
     if args.rpc_urls.iter().any(|url| url == dotk_core::net::RESOLVER) {
         log::warn!("--rpc-url resolver: the public resolver network is often overloaded");
     }
     let watch = check_manifest(&args, &genesis)?;
-    let derived = Derived { watch, prefix, net_bps: dotk_core::fees::net_bps(&args.network)? };
+    let derived = Derived { watch, prefix, net_bps: dotk_core::fees::net_bps(&args.network)?, successor: None }
+        .with_successor(&args, &genesis)?;
     let (listener, kaspad, pool) = connect(&args).await?;
     // Also rejects a manifest whose params and bytecode disagree about the devfund, which
     // leaves the pipeline silently deaf.
     let ident = identity::of(&genesis, &derived.watch).context("deployment manifest")?;
-    let boot = Boot { args: &args, genesis: &genesis, kaspad: kaspad.as_ref(), pool: &pool, ident: &ident, net_bps: derived.net_bps };
+    let boot = Boot {
+        args: &args,
+        genesis: &genesis,
+        kaspad: kaspad.as_ref(),
+        pool: &pool,
+        ident: &ident,
+        net_bps: derived.net_bps,
+        successor: derived.successor.as_ref(),
+    };
     let start = bootstrap(&boot).await?;
     let mut conn = pool.acquire().await.context("acquiring a postgres connection")?;
     db::rotate_history_epoch(&mut conn).await.context("writing a new history epoch")?;
@@ -52,18 +60,6 @@ pub async fn run(args: CliArgs, genesis: GenesisFile, genesis_raw: Bytes) -> Res
 
 fn init_logging(args: &CliArgs) {
     env_logger::Builder::new().parse_filters(&format!("{},sqlx=warn", args.log_level)).init();
-}
-
-/// Fails at boot and not in the evictor task.
-fn check_evictor_wallet(args: &CliArgs, prefix: kaspa_addresses::Prefix) -> Result<()> {
-    match evictor::Payout::from_args(args, prefix)? {
-        None => log::warn!("evictor off: no --evictor-key or --evictor-address"),
-        Some(payout) if payout.is_unfunded() => {
-            log::warn!("evictor unfunded, paying {}: anyone can take the bounty of its evicts", payout.address);
-        }
-        Some(_) => {}
-    }
-    Ok(())
 }
 
 fn check_manifest(args: &CliArgs, genesis: &GenesisFile) -> Result<WatchTemplates> {
@@ -93,6 +89,7 @@ struct Boot<'a> {
     pool: &'a PgPool,
     ident: &'a Identity,
     net_bps: u64,
+    successor: Option<&'a crate::successor::Successor>,
 }
 
 struct Start {
@@ -181,7 +178,7 @@ async fn load_body(boot: &Boot<'_>, source: &snapshot::Bootstrap) -> Result<Opti
 }
 
 async fn import_body(boot: &Boot<'_>, source: &snapshot::Bootstrap, snapshot: &snapshot::Snapshot) -> Result<([u8; 32], Option<u64>)> {
-    let imported = snapshot::import(boot.pool, snapshot, boot.genesis).await.map_err(|e| match source {
+    let imported = snapshot::import_with(boot.pool, snapshot, boot.genesis, boot.successor).await.map_err(|e| match source {
         snapshot::Bootstrap::Fetch { url, .. } => e.context(format!("importing {url}")),
         _ => e.context(format!("importing {}", boot.args.snapshot_file.display())),
     })?;
@@ -234,14 +231,12 @@ struct Tasks {
     web_done: bool,
     audit: JoinHandle<()>,
     audit_done: bool,
-    evictor: Option<JoinHandle<()>>,
 }
 
 fn spawn_tasks(app: &Arc<App>, listener: std::net::TcpListener) -> Tasks {
     let (web, web_stopped) = web::spawn(app.clone(), listener);
     let audit = tokio::spawn(audit::run(app.clone()));
-    let evictor = if app.deployment.args.evictor_on() { Some(tokio::spawn(evictor::run(app.clone()))) } else { None };
-    Tasks { web, web_stopped, web_done: false, audit, audit_done: false, evictor }
+    Tasks { web, web_stopped, web_done: false, audit, audit_done: false }
 }
 
 async fn supervise(progress: &Progress, tasks: &mut Tasks, mut vcp_task: Pin<&mut impl Future<Output = Result<()>>>) -> Result<()> {
@@ -250,10 +245,6 @@ async fn supervise(progress: &Progress, tasks: &mut Tasks, mut vcp_task: Pin<&mu
             r = &mut vcp_task => return r,
             j = &mut tasks.audit, if !tasks.audit_done => {
                 tasks.audit_done = true;
-                propagate_panic(j);
-            }
-            j = async { tasks.evictor.as_mut().expect("guarded by is_some").await }, if tasks.evictor.is_some() => {
-                tasks.evictor = None;
                 propagate_panic(j);
             }
             _ = &mut tasks.web_stopped, if !tasks.web_done => {
@@ -269,9 +260,6 @@ async fn supervise(progress: &Progress, tasks: &mut Tasks, mut vcp_task: Pin<&mu
 async fn join_tasks(tasks: Tasks) {
     if !tasks.audit_done {
         propagate_panic(tasks.audit.await);
-    }
-    if let Some(h) = tasks.evictor {
-        propagate_panic(h.await);
     }
     if let Err(panic) = tasks.web.join() {
         std::panic::resume_unwind(panic);

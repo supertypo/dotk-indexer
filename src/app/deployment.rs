@@ -15,9 +15,23 @@ pub struct Deployment {
     pub watch: WatchTemplates,
     pub prefix: Prefix,
     pub net_bps: u64,
+    pub successor: Option<crate::successor::Successor>,
 }
 
 impl Deployment {
+    /// The successor, once reads have moved to it.
+    pub fn current_successor(&self) -> Option<&crate::successor::Successor> {
+        self.successor.as_ref().filter(|s| s.is_current())
+    }
+
+    /// The covenant id of the registry that reads go to.
+    pub fn registry_covenant_id(&self) -> String {
+        match self.current_successor() {
+            Some(s) => s.covenant_id_hex().to_string(),
+            None => self.genesis.registry_covenant_id.clone(),
+        }
+    }
+
     pub fn gap_address(&self, state: &GapState) -> Result<Address> {
         dotk_core::address::gap_address(&self.watch.gap, self.prefix, state)
     }

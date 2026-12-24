@@ -130,6 +130,7 @@ pub struct Caches {
     pub live_snapshot: Memo<SnapshotBodies>,
     /// `/keyspace`, built at most once per `--cache-ttl`, because a build scans every row.
     pub keyspace: Memo<Tagged>,
+    pub successor_keyspace: Memo<Tagged>,
     /// What `/health` reports, counted by the pipeline after every commit that wrote and after
     /// every self-test pass, so `/health` needs no pool connection and a busy pool is no verdict.
     pub counts: RwLock<Option<crate::db::RegistryCounts>>,
@@ -144,6 +145,7 @@ impl Default for Caches {
         Self {
             live_snapshot: Memo::default(),
             keyspace: Memo::default(),
+            successor_keyspace: Memo::default(),
             counts: RwLock::new(None),
             counting: tokio::sync::Mutex::new(()),
             counts_stale: AtomicBool::new(false),
@@ -154,10 +156,10 @@ impl Default for Caches {
 impl Caches {
     /// Counts on the pipeline's pool. A failure keeps the last counts, because the pipeline
     /// raises its own alarm for a database that is gone.
-    pub async fn refresh_counts(&self, db: &PgPool) {
+    pub async fn refresh_counts(&self, db: &PgPool, reg: crate::model::Registry) {
         let _counting = self.counting.lock().await;
         let counts = match db.acquire().await {
-            Ok(mut conn) => crate::db::counts(&mut conn).await,
+            Ok(mut conn) => crate::db::counts(&mut conn, reg).await,
             Err(e) => Err(e.into()),
         };
         match counts {

@@ -47,6 +47,11 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cards: Vec<ExportCard>,
     pub events: Vec<ExportEvent>,
+    /// The successor registry, when this indexer follows one. The fields above describe the
+    /// predecessor, the registry that this deployment's manifest names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub successor: Option<super::successor::SuccessorSnapshot>,
 }
 
 /// Binary fields are hex.
@@ -153,7 +158,7 @@ pub struct ExportGap {
 }
 
 /// Postgres stores a `u64` as `bigint`, so a value above `i64::MAX` turns negative. A negative
-/// `accepted_daa` makes the evictor offer the key again every tick, and a negative `blue_score`
+/// `accepted_daa` makes a PENDING deed look ripe for eviction at once, and a negative `blue_score`
 /// escalates every reorg for the life of the process.
 fn bigint_u64(v: u64, what: &str) -> Result<u64> {
     sql_i64(v).with_context(|| format!("{what} is {v}, above i64::MAX, so postgres stores it negative"))?;

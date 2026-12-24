@@ -5,8 +5,8 @@ use sqlx::postgres::PgArguments;
 use sqlx::{FromRow, PgConnection, Row};
 
 use super::{GapRowSql, begin_repeatable_read, gap_image_from_sql, set_local_statement_timeout};
-use crate::convert::{fit, sql_i32};
-use crate::model::{GapRow, HistoryOp, RowKind};
+use crate::convert::{fit, sql_i32, sql_i64};
+use crate::model::{GapRow, HistoryOp, Registry, RowKind};
 
 fn gap_from_pg(r: &sqlx::postgres::PgRow) -> Result<([u8; 32], GapRow)> {
     let (lo, row) = gap_image_from_sql(GapRowSql::from_row(r)?)?;
@@ -115,14 +115,20 @@ const KEY_PREFIX_BIGINT: &str = "
 const KEYSPACE_UNITS: i64 = 1 << 56;
 
 /// Repeatable read, because the width buckets scale by the gap count read one statement earlier. `statement_timeout`
-/// replaces the session's for this transaction, and zero disables it.
-pub async fn keyspace_summary(conn: &mut PgConnection, statement_timeout: Duration) -> Result<KeyspaceSummary> {
+/// replaces the session's for this transaction, and zero disables it. The successor's registrations are the
+/// predecessor's below `cutoff_daa`, whose names it migrates, and its own.
+pub async fn keyspace_summary(
+    conn: &mut PgConnection,
+    statement_timeout: Duration,
+    reg: Registry,
+    cutoff_daa: u64,
+) -> Result<KeyspaceSummary> {
     let mut tx = begin_repeatable_read(conn).await?;
     set_local_statement_timeout(&mut tx, statement_timeout).await?;
 
     let mut keys_by_prefix = vec![[0i64; 3]; KEY_PREFIX_BUCKETS];
-    let rows =
-        sqlx::query("SELECT get_byte(key, 0) AS bucket, kind, count(*) AS n FROM deeds GROUP BY 1, 2").fetch_all(&mut *tx).await?;
+    let sql = format!("SELECT get_byte(key, 0) AS bucket, kind, count(*) AS n FROM {} GROUP BY 1, 2", reg.deeds_table());
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).fetch_all(&mut *tx).await?;
     for r in &rows {
         let bucket: i32 = r.try_get("bucket")?;
         let kind: i16 = r.try_get("kind")?;
@@ -131,10 +137,20 @@ pub async fn keyspace_summary(conn: &mut PgConnection, statement_timeout: Durati
         keys_by_prefix[fit::<_, usize>(bucket)?][slot] = n;
     }
 
-    let gaps: i64 = sqlx::query_scalar("SELECT count(*) FROM gaps").fetch_one(&mut *tx).await?;
-    let (gaps_by_width, gaps_wider) = gap_widths(&mut tx, gaps).await?;
+    let sql = format!("SELECT count(*) FROM {}", reg.gaps_table());
+    let gaps: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).fetch_one(&mut *tx).await?;
+    let (gaps_by_width, gaps_wider) = gap_widths(&mut tx, gaps, reg).await?;
 
-    let registrations_by_day = sqlx::query_as::<_, (i64, i64)>(REGISTRATIONS_BY_DAY_SQL).bind(DAY_MS).fetch_all(&mut *tx).await?;
+    let registrations_by_day = match reg {
+        Registry::Predecessor => sqlx::query_as::<_, (i64, i64)>(REGISTRATIONS_BY_DAY_SQL).bind(DAY_MS).fetch_all(&mut *tx).await?,
+        Registry::Successor => {
+            sqlx::query_as::<_, (i64, i64)>(SUCCESSOR_REGISTRATIONS_BY_DAY_SQL)
+                .bind(DAY_MS)
+                .bind(sql_i64(cutoff_daa)?)
+                .fetch_all(&mut *tx)
+                .await?
+        }
+    };
     tx.commit().await?;
     Ok(KeyspaceSummary { keys_by_prefix, gaps, gaps_by_width, gaps_wider, registrations_by_day })
 }
@@ -144,17 +160,22 @@ pub async fn keyspace_summary(conn: &mut PgConnection, statement_timeout: Durati
 const REGISTRATIONS_BY_DAY_SQL: &str = "SELECT block_time / $1 AS day, count(*) FROM history WHERE op = 0 GROUP BY 1 ORDER BY 1";
 const _: () = assert!(HistoryOp::Register as i16 == 0, "the literal above is the register op");
 
+const SUCCESSOR_REGISTRATIONS_BY_DAY_SQL: &str = "SELECT block_time / $1 AS day, count(*) FROM history \
+     WHERE (registry = 0 AND op = 0 AND daa_score < $2) OR (registry = 1 AND op = 1) GROUP BY 1 ORDER BY 1";
+const _: () = assert!(HistoryOp::Activate as i16 == 1, "the literal above is the activate op");
+
 /// `width_bucket` answers n+1 above the range, which counts as `gaps_wider`.
-async fn gap_widths(tx: &mut PgConnection, gaps: i64) -> Result<(Vec<i64>, i64)> {
+async fn gap_widths(tx: &mut PgConnection, gaps: i64, reg: Registry) -> Result<(Vec<i64>, i64)> {
     let mut counts = vec![0i64; GAP_WIDTH_BUCKETS];
     if gaps == 0 {
         return Ok((counts, 0));
     }
     let span = fit::<_, i64>(GAP_WIDTH_BUCKETS)? / GAP_WIDTH_BUCKETS_PER_AVERAGE * (KEYSPACE_UNITS / gaps);
     let sql = format!(
-        "SELECT width_bucket(({hi}) - ({lo}), 0, $1, $2) AS b, count(*) AS n FROM gaps GROUP BY 1",
+        "SELECT width_bucket(({hi}) - ({lo}), 0, $1, $2) AS b, count(*) AS n FROM {table} GROUP BY 1",
         hi = KEY_PREFIX_BIGINT.replace("{k}", "hi"),
         lo = KEY_PREFIX_BIGINT.replace("{k}", "lo"),
+        table = reg.gaps_table(),
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(span).bind(fit::<_, i32>(GAP_WIDTH_BUCKETS)?).fetch_all(&mut *tx).await?;
     let mut wider = 0i64;

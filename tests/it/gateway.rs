@@ -40,7 +40,7 @@ async fn register(h: &Harness, w: &mut World, name: &str) {
 
 async fn mint(h: &Harness, w: &mut World, name: &str, records: &Records) {
     let key = dotk_core::key_of(name);
-    let tx = w.transfer_with_card(name, &OWNER_B, records, &OWNER_B);
+    let tx = w.transfer_with_card(name, &OWNER_A, records, &OWNER_A);
     h.sim.add_block(vec![tx.clone()]);
     h.wait_until("the card's transfer", || async { matches!(h.deed_row(&key).await, Some(r) if r.outpoint_txid == Some(tx.txid)) })
         .await;

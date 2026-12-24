@@ -37,7 +37,8 @@ pub(super) struct NameResponse {
 /// The indexer proves nothing about a card. A reader proves one against its own node: a live
 /// UTXO sits at `cardAddress`, that UTXO is output 1 of the transaction that created the deed's
 /// current UTXO, `blob` hashes to `recordsHash`, and `blob` is at most 16 KiB. The indexer checks
-/// the last two before it serves a card.
+/// the last two before it serves a card. It also serves only a card whose transaction kept the
+/// deed's owner, which no node can show a reader.
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct CardOut {
@@ -192,17 +193,21 @@ pub(super) struct DeedOut {
 
 impl DeedOut {
     pub(super) fn new(deployment: &Deployment, state: DeedState, row: &DeedRow) -> anyhow::Result<Self> {
+        Ok(Self::at(deployment.deed_address(&state)?.to_string(), state, row))
+    }
+
+    pub(super) fn at(deed_address: String, state: DeedState, row: &DeedRow) -> Self {
         let active = state.status == Status::Active;
-        Ok(Self {
+        Self {
             status: state.status.into(),
             owner_type: active.then_some(state.owner_type as u8),
             owner: active.then(|| hex32(&state.owner)),
-            deed_address: deployment.deed_address(&state)?.to_string(),
+            deed_address,
             claim: row.claim.map(|c| hex32(&c)),
             outpoint_txid: row.outpoint_txid.map(|t| hex32(&t)),
             outpoint_index: row.outpoint_index,
             accepted_daa: row.accepted_daa,
-        })
+        }
     }
 }
 
@@ -265,16 +270,36 @@ impl From<RowKind> for KeyKindOut {
 }
 
 /// One gap: the open interval `(lo, hi)` of unregistered keyspace, hex. Its P2SH address hashes
-/// from these two bounds.
+/// from these two bounds, and in a registry whose gaps carry the migration fields, from `root`,
+/// `count` and `next` after them.
 #[derive(Serialize, ToSchema)]
 pub(super) struct GapOut {
     lo: String,
     hi: String,
+    /// The migration root, hex. Present only where the registry's gaps carry it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    root: Option<String>,
+    /// The number of leaves in the migration list. Present with `root`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    count: Option<u64>,
+    /// The index of the next leaf to migrate, equal to `count` everywhere but the frontier.
+    /// Present with `root`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    next: Option<u64>,
 }
 
 impl From<GapState> for GapOut {
     fn from(g: GapState) -> Self {
-        Self { lo: hex32(&g.lo), hi: hex32(&g.hi) }
+        Self { lo: hex32(&g.lo), hi: hex32(&g.hi), root: None, count: None, next: None }
+    }
+}
+
+impl From<dotk_core::v2::GapState> for GapOut {
+    fn from(g: dotk_core::v2::GapState) -> Self {
+        Self { lo: hex32(&g.lo), hi: hex32(&g.hi), root: Some(hex32(&g.root)), count: Some(g.count), next: Some(g.next) }
     }
 }
 
@@ -337,6 +362,7 @@ pub(super) enum HistoryOpOut {
     Evict,
     Discover,
     Sweep,
+    Migrate,
 }
 
 impl From<HistoryOp> for HistoryOpOut {
@@ -349,6 +375,7 @@ impl From<HistoryOp> for HistoryOpOut {
             HistoryOp::Evict => Self::Evict,
             HistoryOp::Discover => Self::Discover,
             HistoryOp::Sweep => Self::Sweep,
+            HistoryOp::Migrate => Self::Migrate,
         }
     }
 }
@@ -426,13 +453,21 @@ pub(super) struct HistoryEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     payload: Option<String>,
+    /// The covenant id of the registry that the entry happened in. A name's history runs from
+    /// the predecessor registry into its successor.
+    registry: String,
 }
 
 impl HistoryEntry {
-    pub(super) fn new(stored: &db::StoredHistory, with_payload: bool) -> Self {
+    pub(super) fn new(stored: &db::StoredHistory, with_payload: bool, deployment: &Deployment) -> Self {
         let row = &stored.row;
         let state = row.state.as_ref();
+        let registry = match (row.registry, &deployment.successor) {
+            (crate::model::Registry::Successor, Some(s)) => s.covenant_id_hex().to_string(),
+            _ => deployment.genesis.registry_covenant_id.clone(),
+        };
         Self {
+            registry,
             history_seq: stored.id,
             key: hex32(&row.key),
             op: row.op.into(),
@@ -787,6 +822,74 @@ pub(super) struct HealthResponse {
     /// The network the manifest was deployed on. With `registryCovenantId`, it identifies the
     /// registry.
     pub(super) network: String,
+    /// The successor registry and the switchover, when this indexer follows one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub(super) successor: Option<SuccessorHealth>,
+}
+
+/// The switchover rule as this indexer last evaluated it.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SuccessorHealth {
+    pub(super) registry_covenant_id: String,
+    /// Whether reads have moved to the successor.
+    pub(super) current: bool,
+    /// Why the predecessor stays current. Absent after the switchover.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub(super) refusal: Option<String>,
+    /// The root on chain differs from the root of this indexer's own list. The indexer then
+    /// never switches, and `/health` answers 503.
+    pub(super) root_mismatch: bool,
+    /// blake3 of the sellers file that the list returns names to, hex.
+    pub(super) sellers_hash: String,
+    /// The root and the leaf count of this indexer's own migration list, hex and decimal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub(super) list_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub(super) list_count: Option<u64>,
+    /// The top gap's `root`, `count` and `next`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub(super) chain_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub(super) chain_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub(super) chain_next: Option<u64>,
+    /// Whether the successor's last self-test proved its gaps, deeds and commits. `null` before one.
+    #[schema(required = true)]
+    pub(super) proven: Option<bool>,
+}
+
+/// A live commit of the successor registry.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CommitOut {
+    pub(super) txid: String,
+    pub(super) index: u32,
+    pub(super) commitment: String,
+    /// Versioned, `0x0000 ‖ script`, as the commit's payload carries it.
+    pub(super) funder_spk: String,
+    pub(super) value: u64,
+    /// DAA score of the accepting chain block.
+    pub(super) accepted_daa: u64,
+    /// The first DAA score at which a register can spend it: `acceptedDaa + T_COMMIT`.
+    pub(super) matures_daa: u64,
+}
+
+/// The live commits that an address funded, oldest first.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CommitsResponse {
+    pub(super) address: String,
+    pub(super) commits: Vec<CommitOut>,
+    /// The successor registry, which every commit here names.
+    pub(super) registry_covenant_id: String,
 }
 
 // A hand-written mirror of `dotk_core::watch::GenesisFile`, which knows nothing of OpenAPI. A test

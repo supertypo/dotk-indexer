@@ -3,15 +3,15 @@
 The indexer of [dotk.name](https://dotk.name), the `.k` name registry on Kaspa. It follows the
 virtual chain into Postgres and serves the registry over HTTP. Its self-test proves the served
 registry against the node's UTXO set, and each answer carries what a reader needs to check it
-against the chain. It also evicts expired registrations for their bounty.
+against the chain.
 
 The deployments of mainnet and testnet-10 are built in. `--network` selects one, and the default
 is mainnet.
 
 ## Run with Docker Compose
 
-`docker-compose.yaml` runs the indexer beside a Postgres. Put your node's wRPC URL in `--rpc-url`
-and your Kaspa address in `--evictor-address`, then start both:
+`docker-compose.yaml` runs the indexer beside a Postgres. Put your node's wRPC URL in `--rpc-url`,
+then start both:
 
 ```bash
 docker compose up -d
@@ -32,12 +32,6 @@ import.
 `--rpc-url=ws://<host>:17110`. The value `resolver` picks a public node, but those public nodes are
 often overloaded.
 
-With `--evictor-address`, the evictor clears expired registrations, but their bounty is unsigned
-and anyone can take it. A key in its place funds and signs every evict, so the key's address
-collects the bounty. Pass it as the `DOTK_EVICTOR_KEY` environment variable (64 hex characters),
-because a `--evictor-key` argument is readable by every local user in the process list. Without
-either flag the evictor is off.
-
 ## Run a release binary
 
 Each [release](https://github.com/supertypo/dotk-indexer/releases) carries gzipped Linux binaries
@@ -52,8 +46,7 @@ names, and a Postgres.
 cargo build --release
 ./target/release/dotk-indexer \
   --rpc-url ws://<host>:17110 \
-  --database-url postgres://postgres:postgres@localhost:5432/postgres \
-  --evictor-address kaspa:<your address>
+  --database-url postgres://postgres:postgres@localhost:5432/postgres
 ```
 
 `--help` lists the flags an operator sets. A few hidden timing flags are in `src/config.rs`. The

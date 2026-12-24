@@ -43,12 +43,30 @@ pub async fn verify_checkpoint(kaspad: &dyn Kaspad, snapshot: &Snapshot, net_bps
     if let Some(e) = snapshot.events.iter().find(|e| e.blue_score > ceiling) {
         anyhow::bail!("the body journals key {} at blue score {}, above the {ceiling} its checkpoint allows", e.key, e.blue_score);
     }
+    let successor_events = snapshot.successor.as_ref().map_or(&[][..], |s| &s.events[..]);
+    if let Some(e) = successor_events.iter().find(|e| e.blue_score > ceiling) {
+        anyhow::bail!(
+            "the body journals successor block {} at blue score {}, above the {ceiling} its checkpoint allows",
+            e.block_hash,
+            e.blue_score
+        );
+    }
     Ok(())
 }
 
 /// Imports into a freshly initialized database, in one transaction. Full UTXO validation runs
 /// after catch-up. Returns the checkpoint and the imported journal's coverage floor.
 pub async fn import(pool: &PgPool, snapshot: &Snapshot, genesis: &GenesisFile) -> Result<([u8; 32], Option<u64>)> {
+    import_with(pool, snapshot, genesis, None).await
+}
+
+/// Also imports the successor's section into an indexer that follows that successor.
+pub async fn import_with(
+    pool: &PgPool,
+    snapshot: &Snapshot,
+    genesis: &GenesisFile,
+    successor: Option<&crate::successor::Successor>,
+) -> Result<([u8; 32], Option<u64>)> {
     anyhow::ensure!(
         snapshot.registry_covenant_id == genesis.registry_covenant_id,
         "snapshot is for registry {} but this deployment declares {}, so refusing",
@@ -68,6 +86,14 @@ pub async fn import(pool: &PgPool, snapshot: &Snapshot, genesis: &GenesisFile) -
         anyhow::ensure!(db::insert_card_if_absent(&mut tx, &row).await?, "snapshot names the card {}:{} twice", c.txid, c.idx);
     }
     let coverage = import_events(&mut tx, snapshot).await?;
+    match (successor, &snapshot.successor) {
+        (Some(s), Some(section)) => super::successor::import(&mut tx, section, s).await?,
+        (Some(s), None) => db::set_var(&mut tx, super::successor::VAR_SUCCESSOR, s.covenant_id_hex()).await?,
+        (None, Some(section)) => {
+            log::warn!("the snapshot carries successor {}, which this indexer does not follow", section.registry_covenant_id);
+        }
+        (None, None) => {}
+    }
     db::set_var(&mut tx, db::VAR_VCP_CHECKPOINT, &snapshot.vcp_checkpoint).await?;
     tx.commit().await?;
     Ok((checkpoint, coverage))

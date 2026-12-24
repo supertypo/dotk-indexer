@@ -11,7 +11,6 @@ services:
       - --network=mainnet
       - --rpc-url=ws://<your node>:17110
       - --database-url=postgres://postgres:postgres@dotk_db:5432/postgres
-      - --evictor-address=kaspa:<your address>
 
   dotk_db:
     image: postgres:18-alpine

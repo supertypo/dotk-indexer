@@ -3,10 +3,10 @@
 
 mod common;
 
+mod audit;
 mod bootstrap_url;
 mod cards;
 mod double_spend;
-mod evictor_audit;
 mod gateway;
 mod identity;
 mod lineage_gate;
@@ -15,6 +15,7 @@ mod repair_guards;
 mod replay;
 mod scenarios;
 mod snapshot_import;
+mod successor;
 mod supervision;
 mod undo_prop;
 mod web_api;

@@ -1,7 +1,13 @@
+use std::sync::Arc;
+
+use axum::extract::{Request, State};
 use axum::http::StatusCode;
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use utoipa::{IntoResponses, ToSchema};
+
+use crate::app::App;
 
 /// Why a request failed, as a closed set a client can branch on instead of parsing `error`.
 /// Each code implies its HTTP status.
@@ -44,11 +50,15 @@ impl ErrorCode {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct ErrorResponse {
     /// One of a closed set, for branching.
     code: ErrorCode,
     /// The same failure in prose, for a person. Never parsed.
     error: String,
+    /// The covenant id of the registry this indexer serves, as in its success bodies. A client
+    /// takes a `not_found` only from the registry it expects.
+    registry_covenant_id: String,
 }
 
 /// The 503 every registry operation answers before the first self-test verdict.
@@ -70,8 +80,19 @@ pub(super) struct ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.code.status(), axum::Json(ErrorResponse { code: self.code, error: self.msg })).into_response()
+        let registry_covenant_id = REGISTRY.try_with(Clone::clone).unwrap_or_default();
+        (self.code.status(), axum::Json(ErrorResponse { code: self.code, error: self.msg, registry_covenant_id })).into_response()
     }
+}
+
+tokio::task_local! {
+    static REGISTRY: String;
+}
+
+/// Reads the registry before the handler runs, so an error from a request that crosses the
+/// switchover names the predecessor.
+pub(super) async fn registry_mw(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+    REGISTRY.scope(app.deployment.registry_covenant_id(), next.run(req)).await
 }
 
 pub(super) fn err(code: ErrorCode, msg: impl Into<String>) -> ApiError {

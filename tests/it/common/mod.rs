@@ -47,41 +47,6 @@ pub(crate) fn curve_owner(seed: u8) -> [u8; 32] {
 }
 pub(crate) const REGISTRY_COVENANT_ID: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
-pub(crate) const PAYOUT_KEY: &str = "7777777777777777777777777777777777777777777777777777777777777777";
-
-pub(crate) fn payout_address() -> kaspa_addresses::Address {
-    let compressed = dotk_core::sign::compressed_public_key(&{
-        let mut s = [0u8; 32];
-        faster_hex::hex_decode(PAYOUT_KEY.as_bytes(), &mut s).unwrap();
-        s
-    })
-    .unwrap();
-    kaspa_addresses::Address::new(Prefix::Testnet, kaspa_addresses::Version::PubKey, &compressed[1..])
-}
-
-pub(crate) fn devfund_address() -> kaspa_addresses::Address {
-    let spk = test_params().devfund_spk_bytes().unwrap();
-    let spk = kaspa_consensus_core::tx::ScriptPublicKey::from_vec(0, spk);
-    kaspa_txscript::extract_script_pub_key_address(&spk, Prefix::Testnet).unwrap()
-}
-
-pub(crate) const PAYOUT_SEED_VALUE: u64 = 1_000_000;
-
-/// The evictor's funding input. It must be in the genesis block.
-pub(crate) fn payout_seed_tx() -> SimTx {
-    SimTx {
-        txid: [0x77; 32],
-        sig_scripts: vec![],
-        inputs: vec![],
-        outputs: vec![SimOut {
-            value: PAYOUT_SEED_VALUE,
-            spk: kaspa_txscript::pay_to_address_script(&payout_address()).script().to_vec(),
-            covenant_id: None,
-        }],
-        payload: vec![],
-    }
-}
-
 /// Its `t_evict` is short.
 pub(crate) fn genesis_file() -> GenesisFile {
     serde_json::from_str(dotk_core::TEST_GENESIS).expect("the test deployment")
@@ -377,10 +342,6 @@ impl World {
     }
 }
 
-pub(crate) fn gap_script_hash(gap: &GapState) -> [u8; 32] {
-    dotk_core::blake2b(&templates().gap.materialize(&gap.encode()).unwrap())
-}
-
 pub(crate) fn name_inside(lo: &[u8; 32], hi: &[u8; 32], salt: &str) -> String {
     (0..10_000)
         .map(|i| format!("{salt}-{i}"))
@@ -448,9 +409,6 @@ pub(crate) fn fast_args() -> CliArgs {
     args.vcp_tip_distance = 0;
     args.selftest_interval = Duration::from_secs(3600);
     args.selftest_confirm_delay = Duration::from_millis(30);
-    args.evictor_tick = Duration::from_millis(50);
-    args.evictor_key = None;
-    args.evictor_address = None;
     args
 }
 
@@ -476,21 +434,12 @@ impl Harness {
         selftest: SelfTest,
     ) -> Self {
         let _ = env_logger::Builder::new().parse_filters("info").is_test(true).try_init();
-        let evictor_on = args.evictor_on();
         let app = test_app(pool, sim.clone(), args, coverage_floor);
         let mut tasks = vec![tokio::spawn(dotk_indexer::chain::run(app.clone(), start))];
-        // The evictor waits for the startup verdict.
-        if matches!(selftest, SelfTest::Ambient) || evictor_on {
+        if matches!(selftest, SelfTest::Ambient) {
             let app = app.clone();
             tasks.push(tokio::spawn(async move {
                 dotk_indexer::audit::run(app).await;
-                Ok(())
-            }));
-        }
-        if evictor_on {
-            let app = app.clone();
-            tasks.push(tokio::spawn(async move {
-                dotk_indexer::evictor::run(app).await;
                 Ok(())
             }));
         }
@@ -609,14 +558,10 @@ async fn boot_named(name: &str, args: CliArgs, selftest: SelfTest) -> (Harness, 
     let pool = fresh_pool(name).await;
     db::migrate(&pool).await.unwrap();
     let (world, genesis_tx) = World::new();
-    let mut genesis_block = vec![genesis_tx];
-    if args.evictor_key.is_some() {
-        genesis_block.push(payout_seed_tx());
-    }
-    let sim = Arc::new(SimKaspad::new(Prefix::Testnet, genesis_block));
+    let sim = Arc::new(SimKaspad::new(Prefix::Testnet, vec![genesis_tx]));
     let start = sim.dag_info().await.unwrap().virtual_parent;
     // The mandatory startup pass, which the audit task runs otherwise.
-    let no_task = matches!(selftest, SelfTest::Driven) && !args.evictor_on();
+    let no_task = matches!(selftest, SelfTest::Driven);
     let h = Harness::boot_with(pool, sim, args, start, 0, selftest);
     if no_task {
         h.caught_up_without_a_block();
@@ -659,6 +604,7 @@ pub(crate) fn snapshot_at(
         deeds,
         cards: vec![],
         events,
+        successor: None,
     }
 }
 

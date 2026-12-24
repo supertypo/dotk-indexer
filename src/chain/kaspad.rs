@@ -6,7 +6,6 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use deadpool::managed::{Manager, Metrics, Object, Pool, RecycleError, RecycleResult};
 use kaspa_addresses::Address;
-use kaspa_consensus_core::tx::Transaction;
 use kaspa_rpc_core::RpcResult;
 use kaspa_rpc_core::api::rpc::RpcApi;
 use kaspa_rpc_core::model::RpcDataVerbosityLevel;
@@ -269,24 +268,6 @@ impl Kaspad for PooledKaspad {
     async fn sink_blue_score(&self) -> Result<u64> {
         pooled(self.client().await?, TIP_DEADLINE, "getSinkBlueScore", |client| async move { client.get_sink_blue_score().await })
             .await
-    }
-
-    async fn market(&self) -> dotk_core::fees::Market {
-        match self.client().await {
-            Ok(client) => dotk_core::net::market(&client).await,
-            Err(_) => dotk_core::fees::Market::default(),
-        }
-    }
-
-    /// A failed submit keeps its connection, because a rejection is an answer.
-    async fn submit(&self, tx: &Transaction) -> Result<String> {
-        let tx = kaspa_rpc_core::RpcTransaction::from(tx);
-        let conn = self.client().await?;
-        let id = bounded(Arc::clone(&conn), TIP_DEADLINE, "submitTransaction", |client| async move {
-            client.submit_transaction(tx, false).await
-        })
-        .await?;
-        Ok(id.to_string())
     }
 
     async fn pin<'a>(&'a self) -> Result<Box<dyn Node + 'a>> {

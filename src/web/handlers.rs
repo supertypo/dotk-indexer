@@ -10,10 +10,10 @@ use axum::response::{IntoResponse, Response};
 use dotk_core::state::OwnerType;
 
 use super::dto::{
-    BlockRef, CardOut, DayCount, DeedOut, GapOut, GapsByWidth, HealthQuery, HealthResponse, HistoryEntry, HistoryFeedQuery,
-    HistoryFeedResponse, HistoryQuery, HistoryResponse, KeyKindOut, KeyResponse, KeysByPrefix, KeyspaceResponse, KeyspaceTotals,
-    Manifest, NameResponse, NeighborGaps, NoQuery, OwnerResponse, SelfTestDetail, SelfTestSummary, SnapshotQuery, SpenderCardsQuery,
-    SpenderCardsResponse,
+    BlockRef, CardOut, CommitOut, CommitsResponse, DayCount, DeedOut, GapOut, GapsByWidth, HealthQuery, HealthResponse, HistoryEntry,
+    HistoryFeedQuery, HistoryFeedResponse, HistoryQuery, HistoryResponse, KeyKindOut, KeyResponse, KeysByPrefix, KeyspaceResponse,
+    KeyspaceTotals, Manifest, NameResponse, NeighborGaps, NoQuery, OwnerResponse, SelfTestDetail, SelfTestSummary, SnapshotQuery,
+    SpenderCardsQuery, SpenderCardsResponse, SuccessorHealth,
 };
 use super::error::{ApiError, ErrorCode, ErrorResponse, Internal, NotReady, err, internal};
 use super::middleware::{CachePolicy, cached, live_cache_policy, tagged_json};
@@ -24,9 +24,10 @@ use crate::audit::{NameLookup, look_up_name};
 use crate::convert::hex32;
 use crate::db;
 use crate::derive;
-use crate::model::RowKind;
 use crate::model::{OwnerTypeParam, SpenderTypeParam};
+use crate::model::{Registry, RowKind};
 use crate::snapshot;
+use crate::successor::Successor;
 
 /// The manifest never changes.
 pub const GENESIS_CACHE_TTL: Duration = Duration::from_hours(1);
@@ -59,6 +60,9 @@ pub(super) async fn get_name(
     let name = valid_name(&raw)?;
     ready(&app.verdict).await?;
     let mut conn = acquire(&app.backends, "/names").await?;
+    if let Some(s) = app.deployment.current_successor() {
+        return successor_name(&app, s, &mut conn, name).await;
+    }
     let (key, row) = match look_up_name(&app.verdict, &mut conn, &name).await.map_err(|e| internal("looking a name up", e))? {
         NameLookup::Active(key, row) => (key, row),
         NameLookup::Held => return Err(err(ErrorCode::NotFound, "registered, but pending or with an owner this indexer cannot name")),
@@ -76,9 +80,46 @@ pub(super) async fn get_name(
         address: dotk_core::address::owner_address(app.deployment.prefix, state.owner_type, &owner).map(|a| a.to_string()),
         deed_address: deed.to_string(),
         card: card.map(|h| CardOut::new(&app.deployment, h)),
-        registry_covenant_id: app.deployment.genesis.registry_covenant_id.clone(),
+        registry_covenant_id: app.deployment.registry_covenant_id(),
     })
     .into_response())
+}
+
+async fn successor_name(app: &App, s: &Successor, conn: &mut sqlx::PgConnection, name: String) -> Result<Response, ApiError> {
+    if s.proven().is_none_or(|w| w.withholds_deed(&dotk_core::key_of(&name))) {
+        return Err(unproven());
+    }
+    let Some((key, row)) =
+        db::deed_by_name_in(conn, Registry::Successor, &name).await.map_err(|e| internal("looking a name up", e))?
+    else {
+        return Err(err(ErrorCode::NotFound, "not registered"));
+    };
+    let state = row.deed_state(key).ok_or_else(|| internal("deriving deed state", "the row carries no owner"))?;
+    let deed = dotk_core::address::deed_address(&s.templates.deed, app.deployment.prefix, &state)
+        .map_err(|e| internal("deriving the deed address for /names", e))?;
+    let card = db::live_card_by_key_in(conn, Registry::Successor, &key).await.map_err(|e| internal("reading a name's card", e))?;
+    Ok(axum::Json(NameResponse {
+        name,
+        owner_type: state.owner_type as u8,
+        owner: hex32(&state.owner),
+        address: dotk_core::address::owner_address(app.deployment.prefix, state.owner_type, &state.owner).map(|a| a.to_string()),
+        deed_address: deed.to_string(),
+        card: card.map(|h| CardOut::new(&app.deployment, h)),
+        registry_covenant_id: s.covenant_id_hex().to_string(),
+    })
+    .into_response())
+}
+
+/// The successor once reads have moved to it, and only while its last self-test proved it.
+fn proven_successor(app: &App) -> Result<Option<&Successor>, ApiError> {
+    match app.deployment.current_successor() {
+        Some(s) if s.proven().is_none() => Err(unproven()),
+        other => Ok(other),
+    }
+}
+
+fn registry_of(successor: Option<&Successor>) -> Registry {
+    if successor.is_some() { Registry::Successor } else { Registry::Predecessor }
 }
 
 fn unproven() -> ApiError {
@@ -86,23 +127,28 @@ fn unproven() -> ApiError {
 }
 
 async fn owner_names(app: &App, owner_type: OwnerType, owner: [u8; 32]) -> Result<Response, ApiError> {
-    let withheld = app.verdict.withheld().await;
+    let (reg, withheld) = match app.deployment.current_successor() {
+        Some(s) => (Registry::Successor, s.proven().ok_or_else(unproven)?),
+        None => (Registry::Predecessor, app.verdict.withheld().await),
+    };
+    let withholds = |key: &[u8; 32]| match reg {
+        Registry::Predecessor => withheld.withholds_key(key),
+        Registry::Successor => withheld.withholds_deed(key),
+    };
     let mut conn = acquire(&app.backends, "an owner lookup").await?;
-    let names =
-        db::deeds_by_owner(&mut conn, owner_type as u8, &owner).await.map_err(|e| internal("listing the names an owner holds", e))?;
-    let cards =
-        db::live_cards_by_owner(&mut conn, owner_type as u8, &owner).await.map_err(|e| internal("listing an owner's cards", e))?;
+    let names = db::deeds_by_owner_in(&mut conn, reg, owner_type as u8, &owner)
+        .await
+        .map_err(|e| internal("listing the names an owner holds", e))?;
+    let cards = db::live_cards_by_owner_in(&mut conn, reg, owner_type as u8, &owner)
+        .await
+        .map_err(|e| internal("listing an owner's cards", e))?;
     Ok(axum::Json(OwnerResponse {
         owner_type: owner_type as u8,
         owner: hex32(&owner),
         address: dotk_core::address::owner_address(app.deployment.prefix, owner_type, &owner).map(|a| a.to_string()),
-        names: names.into_iter().filter(|n| !withheld.withholds_key(&dotk_core::key_of(n))).collect(),
-        cards: cards
-            .into_iter()
-            .filter(|h| !withheld.withholds_key(&h.card.state.key))
-            .map(|h| CardOut::new(&app.deployment, h))
-            .collect(),
-        registry_covenant_id: app.deployment.genesis.registry_covenant_id.clone(),
+        names: names.into_iter().filter(|n| !withholds(&dotk_core::key_of(n))).collect(),
+        cards: cards.into_iter().filter(|h| !withholds(&h.card.state.key)).map(|h| CardOut::new(&app.deployment, h)).collect(),
+        registry_covenant_id: app.deployment.registry_covenant_id(),
     })
     .into_response())
 }
@@ -147,9 +193,9 @@ pub(super) async fn get_spender_cards(
         .ok_or_else(|| err(ErrorCode::InvalidOwnerType, "a spender scheme is 0, 133 or 134, in decimal and unpadded"))?;
     let spender =
         path_key(&raw_spender).ok_or_else(|| err(ErrorCode::InvalidKey, "a spender payload is 64 lowercase hex characters"))?;
-    ready(&app.verdict).await?;
+    let reg = ready(&app.verdict).await.and_then(|()| proven_successor(&app).map(registry_of))?;
     let mut conn = acquire(&app.backends, "a spender lookup").await?;
-    let mut hits = db::cards_by_spender(&mut conn, spender_type as u8, &spender, after, i64::from(limit) + 1)
+    let mut hits = db::cards_by_spender_in(&mut conn, reg, spender_type as u8, &spender, after, i64::from(limit) + 1)
         .await
         .map_err(|e| internal("listing a spender's cards", e))?;
     let page = usize::try_from(limit).unwrap_or(usize::MAX);
@@ -167,7 +213,7 @@ pub(super) async fn get_spender_cards(
             .unwrap_or_default(),
         cards: hits.into_iter().map(|h| CardOut::new(&app.deployment, h)).collect(),
         next,
-        registry_covenant_id: app.deployment.genesis.registry_covenant_id.clone(),
+        registry_covenant_id: app.deployment.registry_covenant_id(),
     })
     .into_response())
 }
@@ -232,6 +278,63 @@ pub(super) async fn get_address(
     owner_names(&app, owner_type, owner).await
 }
 
+async fn key_lookup(app: &App, key: [u8; 32]) -> Result<Response, ApiError> {
+    match proven_successor(app)? {
+        Some(s) => successor_key_neighborhood(app, s, key).await,
+        None => key_neighborhood(app, key).await,
+    }
+}
+
+type Occupancy = (Option<DeedOut>, Option<GapOut>, Option<NeighborGaps>);
+
+/// The stored gaps carry the migration fields, which no deed key derives.
+async fn successor_key_neighborhood(app: &App, s: &Successor, key: [u8; 32]) -> Result<Response, ApiError> {
+    let proven_at = match s.status.read().expect("status lock").verdict.as_ref() {
+        Some(v) if v.proven && !v.withheld.withholds_neighborhood(&key) => Some(v.finished_ms),
+        _ => return Err(unproven()),
+    };
+    let mut conn = acquire(&app.backends, "a key lookup").await?;
+    let n = db::successor_neighborhood(&mut conn, &key).await.map_err(|e| internal("reading a key neighborhood", e))?;
+    let (deed, covering, neighbors) = successor_occupancy(app, s, &key, &n)?;
+    let row = n.at.as_ref();
+    Ok(axum::Json(KeyResponse {
+        key: hex32(&key),
+        kind: row.map_or(KeyKindOut::Free, |r| r.kind.into()),
+        name: row.and_then(|r| r.name.clone()),
+        deed,
+        covering,
+        neighbors,
+        registry_covenant_id: s.covenant_id_hex().to_string(),
+        proven: true,
+        proven_at,
+    })
+    .into_response())
+}
+
+/// A key whose gaps the table does not hold is withheld, because nothing derives them.
+fn successor_occupancy(app: &App, s: &Successor, key: &[u8; 32], n: &db::SuccessorNeighborhood) -> Result<Occupancy, ApiError> {
+    let below = n.below.map(|g| g.state);
+    let Some(row) = &n.at else {
+        let covering = below.filter(|g| g.contains(key));
+        if covering.is_none() && *key != dotk_core::registry::KEY_MIN && *key != dotk_core::registry::KEY_MAX {
+            return Err(unproven());
+        }
+        return Ok((None, covering.map(GapOut::from), None));
+    };
+    let (Some(pred), Some(succ)) = (below.filter(|g| g.hi == *key), n.from.map(|g| g.state)) else {
+        return Err(unproven());
+    };
+    let deed = row
+        .deed_state(*key)
+        .map(|state| {
+            dotk_core::address::deed_address(&s.templates.deed, app.deployment.prefix, &state)
+                .map(|a| DeedOut::at(a.to_string(), state, row))
+        })
+        .transpose()
+        .map_err(|e| internal("deriving the deed address for a key", e))?;
+    Ok((deed, None, Some(NeighborGaps { predecessor: GapOut::from(pred), successor: GapOut::from(succ) })))
+}
+
 async fn key_neighborhood(app: &App, key: [u8; 32]) -> Result<Response, ApiError> {
     let mut conn = acquire(&app.backends, "a key lookup").await?;
     let n = db::adjacent_rows(&mut conn, &key).await.map_err(|e| internal("reading a key neighborhood", e))?;
@@ -262,7 +365,7 @@ async fn key_neighborhood(app: &App, key: [u8; 32]) -> Result<Response, ApiError
         neighbors: states
             .neighbors
             .map(|(pred, succ)| NeighborGaps { predecessor: GapOut::from(pred), successor: GapOut::from(succ) }),
-        registry_covenant_id: app.deployment.genesis.registry_covenant_id.clone(),
+        registry_covenant_id: app.deployment.registry_covenant_id(),
         proven,
         proven_at,
     })
@@ -291,7 +394,7 @@ pub(super) async fn get_key(
     checked(query)?;
     let key = path_key(&raw).ok_or_else(|| err(ErrorCode::InvalidKey, "a name key is 64 lowercase hex characters"))?;
     ready(&app.verdict).await?;
-    key_neighborhood(&app, key).await
+    key_lookup(&app, key).await
 }
 
 #[utoipa::path(
@@ -316,7 +419,7 @@ pub(super) async fn get_key_by_name(
     checked(query)?;
     let name = valid_name(&raw)?;
     ready(&app.verdict).await?;
-    key_neighborhood(&app, dotk_core::names::key_of(&name)).await
+    key_lookup(&app, dotk_core::names::key_of(&name)).await
 }
 
 const HISTORY_LIMIT_DEFAULT: u32 = 5;
@@ -359,9 +462,9 @@ pub(super) async fn get_key_history(
         total: u64::try_from(total).unwrap_or(0),
         limit,
         offset,
-        complete: oldest == Some(crate::model::HistoryOp::Register),
-        entries: rows.iter().map(|r| HistoryEntry::new(r, false)).collect(),
-        registry_covenant_id: app.deployment.genesis.registry_covenant_id.clone(),
+        complete: db::history_complete(&oldest),
+        entries: rows.iter().map(|r| HistoryEntry::new(r, false, &app.deployment)).collect(),
+        registry_covenant_id: app.deployment.registry_covenant_id(),
     })
     .into_response())
 }
@@ -410,9 +513,9 @@ pub(super) async fn get_history(
         .map_err(|e| internal("reading a page of history", e))?;
     Ok(axum::Json(HistoryFeedResponse {
         history_epoch: page.epoch,
-        entries: page.rows.iter().map(|r| HistoryEntry::new(r, true)).collect(),
+        entries: page.rows.iter().map(|r| HistoryEntry::new(r, true, &app.deployment)).collect(),
         next: page.next,
-        registry_covenant_id: app.deployment.genesis.registry_covenant_id.clone(),
+        registry_covenant_id: app.deployment.registry_covenant_id(),
     })
     .into_response())
 }
@@ -437,21 +540,28 @@ pub(super) async fn get_keyspace(
 ) -> Result<Response, ApiError> {
     checked(query)?;
     ready(&app.verdict).await?;
+    let reg = registry_of(proven_successor(&app)?);
+    let memo = match reg {
+        Registry::Predecessor => &app.caches.keyspace,
+        Registry::Successor => &app.caches.successor_keyspace,
+    };
     let ttl = app.deployment.args.cache_ttl;
-    let (body, age) = app
-        .caches
-        .keyspace
-        .get(ttl, app.deployment.args.web_build_timeout, build_keyspace(app.clone()))
+    let (body, age) = memo
+        .get(ttl, app.deployment.args.web_build_timeout, build_keyspace(app.clone(), reg))
         .await
         .map_err(|e| internal("building /keyspace", e))?;
     Ok(cached(tagged_json(&body), live_cache_policy(ttl, age)))
 }
 
-async fn build_keyspace(app: Arc<App>) -> anyhow::Result<Tagged> {
+async fn build_keyspace(app: Arc<App>, reg: Registry) -> anyhow::Result<Tagged> {
     // Read before the counts, so the counts are at least as new as the label.
     let last_block = app.verdict.health.read().await.last_block.as_ref().map(BlockRef::from);
     let mut conn = app.backends.web_db.acquire().await.context("acquiring a connection")?;
-    let summary = db::keyspace_summary(&mut conn, app.deployment.args.web_build_timeout).await.context("summarizing the keyspace")?;
+    let successor = app.deployment.successor.as_ref().filter(|_| reg == Registry::Successor);
+    let cutoff = successor.map_or(0, |s| s.genesis.params.cutoff_daa);
+    let summary = db::keyspace_summary(&mut conn, app.deployment.args.web_build_timeout, reg, cutoff)
+        .await
+        .context("summarizing the keyspace")?;
     let kind_column = |kind: RowKind| summary.keys_by_prefix.iter().map(|b| b[kind as usize]).collect::<Vec<_>>();
     let (active, pending, owner_unknown) =
         (kind_column(RowKind::Active), kind_column(RowKind::Pending), kind_column(RowKind::OwnerUnknown));
@@ -462,7 +572,8 @@ async fn build_keyspace(app: Arc<App>) -> anyhow::Result<Tagged> {
         gaps: summary.gaps,
     };
     let body = KeyspaceResponse {
-        registry_covenant_id: app.deployment.genesis.registry_covenant_id.clone(),
+        registry_covenant_id: successor
+            .map_or_else(|| app.deployment.genesis.registry_covenant_id.clone(), |s| s.covenant_id_hex().to_string()),
         totals,
         keys_by_prefix: KeysByPrefix { active, pending, owner_unknown },
         gaps_by_width: GapsByWidth {
@@ -559,7 +670,11 @@ pub(super) async fn get_genesis(
     checked(query)?;
     // The raw bytes, because `GenesisFile` has no catch-all field and re-encoding drops unknown
     // fields.
-    Ok(cached(tagged_json(&app.deployment.genesis_raw), CachePolicy::Ttl(GENESIS_CACHE_TTL)))
+    let raw = match app.deployment.current_successor() {
+        Some(s) => &s.genesis_raw,
+        None => &app.deployment.genesis_raw,
+    };
+    Ok(cached(tagged_json(raw), CachePolicy::Ttl(GENESIS_CACHE_TTL)))
 }
 
 #[utoipa::path(
@@ -586,7 +701,11 @@ pub(super) async fn get_health(
     // Only lag has slack, so a retried poll does not flap. A failed self-test is a 503 at once.
     // A database that is gone stalls the pipeline, which shows as lag.
     let counts = *app.caches.counts.read().await;
-    let healthy = app.progress.lag_tolerated() && self_test.as_ref().is_some_and(|t| t.proven) && counts.is_some();
+    let successor = app.deployment.successor.as_ref().map(successor_health);
+    let healthy = app.progress.lag_tolerated()
+        && self_test.as_ref().is_some_and(|t| t.proven)
+        && counts.is_some()
+        && !successor.as_ref().is_some_and(|s| s.root_mismatch || (s.current && s.proven != Some(true)));
     let counts = counts.unwrap_or_default();
     let body = HealthResponse {
         healthy,
@@ -608,10 +727,84 @@ pub(super) async fn get_health(
         caught_up: app.progress.caught_up(),
         self_test: self_test.as_ref().map(SelfTestSummary::from),
         self_test_detail: self_test.as_ref().filter(|_| query.detail == Some(true)).map(SelfTestDetail::from),
-        registry_covenant_id: app.deployment.genesis.registry_covenant_id.clone(),
+        registry_covenant_id: app.deployment.registry_covenant_id(),
         network: app.deployment.genesis.network.clone(),
+        successor,
     };
     let status = if healthy { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
     // A cached 200 outlives a switch to 503.
     Ok(cached((status, axum::Json(body)).into_response(), CachePolicy::NoStore))
+}
+
+fn successor_health(s: &Successor) -> SuccessorHealth {
+    let status = s.status.read().expect("status lock").clone();
+    let sw = status.switchover.as_ref();
+    let top = sw.and_then(|o| o.facts.top);
+    let list = sw.and_then(|o| o.facts.list.as_ref().ok().copied());
+    SuccessorHealth {
+        registry_covenant_id: s.covenant_id_hex().to_string(),
+        current: sw.is_some_and(|o| o.switched),
+        refusal: sw.and_then(|o| o.refusal.as_ref().map(ToString::to_string)),
+        root_mismatch: sw.is_some_and(|o| o.root_mismatch),
+        sellers_hash: hex32(&s.sellers_hash),
+        list_root: list.map(|(r, _)| hex32(&r)),
+        list_count: list.map(|(_, c)| c),
+        chain_root: top.map(|t| hex32(&t.root)),
+        chain_count: top.map(|t| t.count),
+        chain_next: top.map(|t| t.next),
+        proven: status.verdict.as_ref().map(|v| v.proven),
+    }
+}
+
+#[utoipa::path(
+    method(get),
+    path = "/addresses/{address}/commits",
+    tag = REGISTRY_TAG,
+    summary = "Get the live registration commits that an address funded",
+    params(("address" = String, Path, description = "The funder's Kaspa address")),
+    responses(
+        (status = StatusCode::OK, description = "Success. An address with none answers an empty list, never 404", body = CommitsResponse),
+        (status = StatusCode::BAD_REQUEST, description = "Not an address of this network", body = ErrorResponse),
+        (status = StatusCode::NOT_FOUND, description = "This indexer follows no successor registry", body = ErrorResponse),
+        NotReady,
+        Internal
+    )
+)]
+pub(super) async fn get_address_commits(
+    State(app): State<Arc<App>>,
+    raw: Result<Path<String>, PathRejection>,
+    query: Result<Query<NoQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let raw = path(raw, ErrorCode::InvalidAddress, "address")?;
+    checked(query)?;
+    let addr =
+        dotk_core::address::parse(&raw, app.deployment.prefix).map_err(|e| err(ErrorCode::InvalidAddress, format!("address: {e}")))?;
+    let Some(s) = &app.deployment.successor else {
+        return Err(err(ErrorCode::NotFound, "this indexer follows no successor registry"));
+    };
+    if s.status.read().expect("status lock").verdict.as_ref().is_none_or(|v| v.failing.iter().any(|f| f.starts_with("commit:"))) {
+        return Err(unproven());
+    }
+    let mut funder_spk = vec![0u8, 0u8];
+    funder_spk.extend_from_slice(kaspa_txscript::pay_to_address_script(&addr).script());
+    let mut conn = acquire(&app.backends, "a commit lookup").await?;
+    let rows = db::commits_by_funder(&mut conn, &funder_spk).await.map_err(|e| internal("listing an address's commits", e))?;
+    let t_commit = s.genesis.params.t_commit;
+    Ok(axum::Json(CommitsResponse {
+        address: addr.to_string(),
+        commits: rows
+            .into_iter()
+            .map(|c| CommitOut {
+                txid: hex32(&c.txid),
+                index: c.idx,
+                commitment: hex32(&c.commitment),
+                funder_spk: faster_hex::hex_string(&c.funder_spk),
+                value: c.value,
+                accepted_daa: c.accepted_daa,
+                matures_daa: c.accepted_daa.saturating_add(t_commit),
+            })
+            .collect(),
+        registry_covenant_id: s.covenant_id_hex().to_string(),
+    })
+    .into_response())
 }

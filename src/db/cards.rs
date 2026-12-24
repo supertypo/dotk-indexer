@@ -5,7 +5,7 @@ use sqlx::{PgConnection, Row};
 
 use super::key32;
 use crate::convert::{sql_i32, sql_i64, sql_u8, sql_u32, sql_u64};
-use crate::model::CardRow;
+use crate::model::{CardRow, Registry};
 
 fn card_from_pg(r: &sqlx::postgres::PgRow) -> Result<CardRow> {
     let spender_type: i16 = r.try_get("spender_type")?;
@@ -115,8 +115,17 @@ pub async fn mark_card_if_matches(
 }
 
 pub async fn live_card_by_key(conn: &mut PgConnection, key: &[u8; 32]) -> Result<Option<CardHit>> {
+    live_card_by_key_in(conn, Registry::Predecessor, key).await
+}
+
+fn card_hit_in(reg: Registry) -> String {
+    CARD_HIT.replacen("JOIN deeds", &format!("JOIN {}", reg.deeds_table()), 1)
+}
+
+pub async fn live_card_by_key_in(conn: &mut PgConnection, reg: Registry, key: &[u8; 32]) -> Result<Option<CardHit>> {
+    let card_hit = card_hit_in(reg);
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "{CARD_HIT} WHERE c.key = $1 AND c.idx = 1 AND c.swept_at IS NULL AND d.kind = 0 AND d.outpoint_txid = c.txid"
+        "{card_hit} WHERE c.key = $1 AND c.idx = 1 AND c.swept_at IS NULL AND d.kind = 0 AND d.outpoint_txid = c.txid"
     )))
     .bind(key.as_slice())
     .fetch_optional(conn)
@@ -124,9 +133,10 @@ pub async fn live_card_by_key(conn: &mut PgConnection, key: &[u8; 32]) -> Result
     row.map(|r| card_hit_from_pg(&r)).transpose()
 }
 
-pub async fn live_cards_by_owner(conn: &mut PgConnection, owner_type: u8, owner: &[u8; 32]) -> Result<Vec<CardHit>> {
+pub async fn live_cards_by_owner_in(conn: &mut PgConnection, reg: Registry, owner_type: u8, owner: &[u8; 32]) -> Result<Vec<CardHit>> {
+    let card_hit = card_hit_in(reg);
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "{CARD_HIT} WHERE d.kind = 0 AND d.owner_type = $1 AND d.owner = $2 AND d.outpoint_txid = c.txid AND c.idx = 1 \
+        "{card_hit} WHERE d.kind = 0 AND d.owner_type = $1 AND d.owner = $2 AND d.outpoint_txid = c.txid AND c.idx = 1 \
          AND c.swept_at IS NULL ORDER BY d.name"
     )))
     .bind(i16::from(owner_type))
@@ -136,19 +146,22 @@ pub async fn live_cards_by_owner(conn: &mut PgConnection, owner_type: u8, owner:
     rows.iter().map(card_hit_from_pg).collect()
 }
 
-/// Live or not, so a wallet finds the cards it left behind.
-pub async fn cards_by_spender(
+/// Live or not, so a wallet finds the cards it left behind. `reg` decides which deeds a card
+/// is live against.
+pub async fn cards_by_spender_in(
     conn: &mut PgConnection,
+    reg: Registry,
     spender_type: u8,
     spender: &[u8; 32],
     after: Option<([u8; 32], u32)>,
     limit: i64,
 ) -> Result<Vec<CardHit>> {
+    let card_hit = card_hit_in(reg);
     // Two statements keep the cursor an index bound under a generic plan.
     let first =
-        format!("{CARD_HIT} WHERE c.spender_type = $1 AND c.spender = $2 AND c.swept_at IS NULL ORDER BY c.txid, c.idx LIMIT $3");
+        format!("{card_hit} WHERE c.spender_type = $1 AND c.spender = $2 AND c.swept_at IS NULL ORDER BY c.txid, c.idx LIMIT $3");
     let later = format!(
-        "{CARD_HIT} WHERE c.spender_type = $1 AND c.spender = $2 AND c.swept_at IS NULL AND (c.txid, c.idx) > ($4, $5) \
+        "{card_hit} WHERE c.spender_type = $1 AND c.spender = $2 AND c.swept_at IS NULL AND (c.txid, c.idx) > ($4, $5) \
          ORDER BY c.txid, c.idx LIMIT $3"
     );
     let query = sqlx::query(sqlx::AssertSqlSafe(if after.is_some() { later } else { first }))

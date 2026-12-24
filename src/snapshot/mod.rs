@@ -6,10 +6,12 @@ mod bootstrap;
 mod export;
 mod format;
 mod import;
+mod successor;
 
 pub use bootstrap::fetch;
 pub(crate) use bootstrap::{Bootstrap, decide};
 pub use export::{EXPORT_EVENT_CAP, export, export_event_window};
 pub(crate) use export::{NoCheckpoint, bodies, export_rows};
 pub use format::{ExportDeed, ExportEvent, ExportRow, Snapshot};
-pub use import::{import, verify_checkpoint};
+pub use import::{import, import_with, verify_checkpoint};
+pub use successor::{ExportCommit, ExportLeaf, ExportSuccessorGap, SuccessorSnapshot, VAR_SUCCESSOR};

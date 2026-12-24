@@ -3,7 +3,6 @@ use std::time::Duration;
 use anyhow::Result;
 use async_trait::async_trait;
 use kaspa_addresses::Address;
-use kaspa_consensus_core::tx::Transaction;
 
 use super::block::VccResponse;
 
@@ -50,10 +49,6 @@ pub trait Kaspad: Send + Sync {
     async fn utxos_by_addresses(&self, addrs: &[Address]) -> Result<Vec<UtxoHit>>;
     async fn dag_info(&self) -> Result<DagInfo>;
     async fn sink_blue_score(&self) -> Result<u64>;
-    /// The fee market that `dotk_core::fees` prices in. A node that cannot answer yields a zero
-    /// feerate, so the fee is the relay floor.
-    async fn market(&self) -> dotk_core::fees::Market;
-    async fn submit(&self, tx: &Transaction) -> Result<String>;
     /// One connection, held until dropped, so every answer comes from the same node.
     async fn pin<'a>(&'a self) -> Result<Box<dyn Node + 'a>>;
 }

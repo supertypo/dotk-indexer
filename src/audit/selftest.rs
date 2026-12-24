@@ -230,7 +230,9 @@ pub async fn run_pass(app: &App) -> Outcome {
         Ok((mut report, publishable)) => {
             log_verdict(&report);
             app.refresh_counts().await;
-            if let Some(export) = publishable {
+            // After the switchover the export serves the successor's rows, which need a proof too.
+            let serves_proven = app.deployment.current_successor().is_none_or(|s| s.proven().is_some());
+            if let Some(export) = publishable.filter(|_| serves_proven) {
                 report.published = publish_proof(&app.verdict, export, report.finished_ms).await;
             }
             app.verdict.health.write().await.selftest = Some(report.clone());
@@ -252,6 +254,18 @@ pub async fn run_pass(app: &App) -> Outcome {
             log::error!("self-test errored (state unchanged, previous result kept): {e:#}");
             Outcome::Errored
         }
+    }
+}
+
+fn log_successor(v: &crate::successor::SuccessorVerdict) {
+    if v.proven {
+        log::info!("successor self-test PASSED: {} gaps, {} deeds, {} commits", v.gaps_checked, v.deeds_checked, v.commits_checked);
+        let (gaps, deeds) = v.withheld.counts();
+        if gaps + deeds > 0 {
+            log::info!("successor self-test: {gaps} gap(s) and {deeds} deed(s) in flux, withheld until the next pass");
+        }
+    } else {
+        log::error!("successor self-test FAILED: {:?}, partition: {:?}", v.failing, v.partition);
     }
 }
 
@@ -527,8 +541,27 @@ async fn selftest_on_one_node(app: &App) -> Result<(SelfTestReport, Option<Snaps
             true
         }
     };
-    app.verdict.owe_followup(owed || cards_failed);
+    let successor_failed = successor_pass(&mut pass).await?;
+    app.verdict.owe_followup(owed || cards_failed || successor_failed);
     Ok((report, publishable))
+}
+
+/// Whether the successor's pass owes a follow-up.
+async fn successor_pass(pass: &mut Pass<'_>) -> Result<bool> {
+    let Some(s) = &pass.app.deployment.successor else { return Ok(false) };
+    match super::successor::successor_pass(pass, s).await {
+        Ok(v) => {
+            log_successor(&v);
+            let owed = !v.proven || v.withheld.counts() != (0, 0);
+            s.status.write().expect("status lock").verdict = Some(v);
+            Ok(owed)
+        }
+        Err(e) if e.is::<ShuttingDown>() || e.is::<FellBehind>() => Err(e),
+        Err(e) => {
+            log::warn!("successor self-test errored (previous verdict kept): {e:#}");
+            Ok(true)
+        }
+    }
 }
 
 /// The third value is whether a follow-up pass is owed.

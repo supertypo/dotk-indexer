@@ -108,11 +108,20 @@ fn parse_journal_retention(s: &str) -> Result<u64, String> {
     Ok(v)
 }
 
-// No `Debug`, because the arguments hold the database password and the evictor key.
+// No `Debug`, because the arguments hold the database password.
 #[derive(Clone, Parser)]
 #[expect(clippy::doc_markdown, reason = "the doc comments are the --help text, and backticks print literally")]
-#[command(name = "dotk-indexer", version = VERSION, about = "dotk.name: indexer, self-proving registry API, evictor")]
+#[command(name = "dotk-indexer", version = VERSION, about = "dotk.name: indexer, self-proving registry API")]
 pub struct CliArgs {
+    /// The manifest of the successor registry, which replaces this deployment's registry at the
+    /// switchover. Without it, the indexer follows the built-in registry alone.
+    #[arg(long, env = "DOTK_SUCCESSOR_MANIFEST", help_heading = "Successor")]
+    pub successor_manifest: Option<PathBuf>,
+    /// A JSON array of hex P2SH owners whose names the migration list returns to their sellers: the
+    /// sale contracts with a live listing. Required with a successor, and `[]` states that there is
+    /// none.
+    #[arg(long, env = "DOTK_MIGRATION_SELLERS", requires = "successor_manifest", help_heading = "Successor")]
+    pub migration_sellers: Option<PathBuf>,
     /// Kaspa network. Selects which built-in deployment to serve.
     #[arg(short, long, default_value = "mainnet", value_parser = crate::genesis::NETWORKS, help_heading = "Connection")]
     pub network: String,
@@ -169,22 +178,6 @@ pub struct CliArgs {
     /// utxoindex read lock for the whole call, so a large batch stalls its index updates.
     #[arg(long, default_value_t = 400, value_parser = clap::value_parser!(u64).range(1..=100_000), help_heading = "Processing")]
     pub selftest_probe_chunk: u64,
-
-    /// Schnorr private key (64 hex characters) that funds and signs every evict. Its address
-    /// receives the bounties (the name bond plus one gap value per evicted deed) and the change.
-    /// The deed's DEPOSIT goes to the protocol's development fund, never to the evictor.
-    ///
-    /// Kaspa sighashes exclude signature scripts, so without a signed funding input nothing
-    /// commits to the payout and a miner can take it.
-    ///
-    /// Without --evictor-key or --evictor-address, the evictor is off.
-    #[arg(long, env = "DOTK_EVICTOR_KEY", hide_env_values = true, help_heading = "Evictor")]
-    pub evictor_key: Option<String>,
-    /// Address that receives evict bounties without a signing key. Every evict goes out
-    /// unfunded and unsigned, so anyone can take its bounty. Evictions stay correct, because a
-    /// miner who rewrites one can change only who gets the bounty. Excludes --evictor-key.
-    #[arg(long, help_heading = "Evictor")]
-    pub evictor_address: Option<String>,
 
     /// Listen address for the API and the status page.
     #[arg(short, long, default_value = "0.0.0.0:7799", help_heading = "Web server")]
@@ -258,9 +251,6 @@ pub struct CliArgs {
     #[arg(long, default_value = "10s", value_parser = parse_duration, hide = true)]
     pub progress_interval: Duration,
     // The integration tests shorten these two to run at millisecond speed.
-    /// How often the evictor scans for deeds to end.
-    #[arg(long, default_value = "10s", value_parser = parse_duration, hide = true)]
-    pub evictor_tick: Duration,
     /// Delay between self-test confirmation re-runs.
     #[arg(long, default_value = "10s", value_parser = parse_duration, hide = true)]
     pub selftest_confirm_delay: Duration,
@@ -269,10 +259,6 @@ pub struct CliArgs {
 impl CliArgs {
     pub fn defaults() -> Self {
         Self::parse_from(["dotk-indexer", "--rpc-url", "ws://127.0.0.1:17110"])
-    }
-
-    pub fn evictor_on(&self) -> bool {
-        self.evictor_key.is_some() || self.evictor_address.is_some()
     }
 }
 

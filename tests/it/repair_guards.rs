@@ -1,7 +1,7 @@
 use crate::common::*;
 use dotk_indexer::model::{DeedRow, GapRow, RowKind};
 
-/// A PENDING row's `accepted_daa` is the evictor's clock, and the UTXO at the deed address carries it.
+/// A PENDING row's `accepted_daa` is the eviction clock, and the UTXO at the deed address carries it.
 /// An ACTIVE row's age is a claim that the chain bounds only from above.
 #[tokio::test]
 async fn a_self_test_rewrites_a_refuted_pending_clock_and_leaves_an_active_age() {

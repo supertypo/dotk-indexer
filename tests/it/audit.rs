@@ -3,350 +3,15 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::common::sim::{SimKaspad, SimTx};
+use crate::common::sim::{SimKaspad, TxQueue, mine_after_query};
 use crate::common::*;
 use dotk_core::registry::{KEY_MAX, KEY_MIN};
-use dotk_core::state::{GapState, OwnerType};
+use dotk_core::state::GapState;
 use dotk_indexer::audit::{Outcome, run_once, run_pass};
 use dotk_indexer::chain::Kaspad;
 use dotk_indexer::convert::hex32;
 use dotk_indexer::model::{DeedRow, RowKind};
 use kaspa_addresses::Prefix;
-
-fn evictor_args() -> dotk_indexer::config::CliArgs {
-    let mut args = fast_args();
-    // An evict has no covenant-seat signature, so only the funding input's SIGHASH_ALL commits to the payout.
-    args.evictor_key = Some(PAYOUT_KEY.into());
-    args
-}
-
-fn squat_blocks(w: &mut World) -> (Vec<Vec<SimTx>>, [u8; 32]) {
-    let (s, a) = w.register("alice", &OWNER_A);
-    let squat = name_above(&dotk_core::key_of("alice"), "squat");
-    let sq = w.split(&squat, &OWNER_B);
-    (vec![vec![s, a], vec![sq]], dotk_core::key_of(&squat))
-}
-
-/// Activation fees land in the devfund too, so an eviction shows only as a delta.
-async fn devfund_amounts(h: &Harness) -> Vec<u64> {
-    let mut v: Vec<u64> = h.sim.utxos_by_addresses(&[devfund_address()]).await.unwrap().into_iter().map(|u| u.amount).collect();
-    v.sort_unstable();
-    v
-}
-
-#[tokio::test]
-async fn evict_collects_the_bounty() {
-    let (h, mut w) = standard_boot("evict", evictor_args()).await;
-    let (blocks, key) = squat_blocks(&mut w);
-    for b in blocks {
-        h.sim.add_block(b);
-    }
-    h.wait_until("squat tracked", || async { matches!(h.deed_row(&key).await, Some(r) if r.kind == RowKind::Pending) }).await;
-    let devfund_before = devfund_amounts(&h).await;
-
-    h.sim.advance_daa(30);
-    h.wait_until("evict submitted", || async { h.sim.submitted_count() >= 1 }).await;
-    h.sim.add_block(vec![]);
-    h.wait_until("squat row deleted by the evict event", || async { h.deed_row(&key).await.is_none() }).await;
-
-    let hits = h.sim.utxos_by_addresses(&[payout_address()]).await.unwrap();
-    let t = templates();
-    assert_eq!(hits.len(), 1, "one payout output: the bounty and the funding change are the same output");
-    let bounty = hits[0].amount - PAYOUT_SEED_VALUE;
-    assert!(bounty > t.params.bond, "the bounty exceeds the name bond (the merge frees a gap too)");
-    assert!(bounty < t.params.bond + t.params.gap_value, "minus a real network fee");
-    // An eviction that drops the deposit passes the checks above, so the test finds it at the devfund.
-    let mut devfund_after = devfund_amounts(&h).await;
-    for amount in &devfund_before {
-        let at = devfund_after.iter().position(|a| a == amount).expect("a devfund utxo disappeared");
-        devfund_after.remove(at);
-    }
-    assert_eq!(devfund_after, vec![t.params.deposit], "the eviction added exactly the deposit to the devfund");
-
-    let evicted = h.sim.submitted_sig_scripts();
-    assert_eq!(evicted.len(), 1);
-    assert_eq!(evicted[0].len(), 4, "three covenant seats plus the funding input");
-    assert!(!evicted[0][3].is_empty(), "the funding input carries a signature");
-    assert!(h.next_verdict().await.proven);
-    h.stop().await;
-}
-
-/// A proven PENDING squat, and an evictor wallet rich enough to pay a fee above its bounty.
-async fn outlay_boot() -> (Harness, World, SimTx, [u8; 32]) {
-    let pool = fresh_pool("evict_outlay").await;
-    dotk_indexer::db::migrate(&pool).await.unwrap();
-    let (mut w, genesis_tx) = World::new();
-    // Rich enough to pay a fee above the bounty, so assembly succeeds and only the outlay check can refuse.
-    let mut seed = payout_seed_tx();
-    seed.outputs[0].value = 2 * dotk_core::MAX_FEE_SOMPI;
-    let sim = Arc::new(SimKaspad::new(Prefix::Testnet, vec![genesis_tx, seed.clone()]));
-    let start = sim.dag_info().await.unwrap().virtual_parent;
-    let h = Harness::boot(pool, sim, evictor_args(), start);
-    let (blocks, key) = squat_blocks(&mut w);
-    for b in blocks {
-        h.sim.add_block(b);
-    }
-    h.wait_until("squat tracked", || async { matches!(h.deed_row(&key).await, Some(r) if r.kind == RowKind::Pending) }).await;
-    assert!(h.wait_selftest().await.proven);
-    (h, w, seed, key)
-}
-
-/// The bounty of the exit of `key`, and the fee that exit pays at a feerate when `seed` funds it.
-fn exit_pricing(h: &Harness, w: &World, key: &[u8; 32], seed: &SimTx) -> (u64, impl Fn(f64) -> u64 + use<>) {
-    use dotk_core::{FundingUtxo, Outpoint};
-    let (pred, succ) = w.flanks(key);
-    let intent = h.app.deployment.watch.build_evict(&pred, w.deed(key), &succ, &h.app.deployment.genesis.params).unwrap();
-    let spk = faster_hex::hex_string(kaspa_txscript::pay_to_address_script(&payout_address()).script());
-    let funding = FundingUtxo {
-        outpoint: Outpoint { transaction_id: faster_hex::hex_string(&seed.txid), index: 0 },
-        value: seed.outputs[0].value,
-        spk: spk.clone(),
-    };
-    let network = h.app.deployment.args.network.clone();
-    let bounty = intent.released;
-    let fee_at = move |feerate: f64| {
-        let asm = dotk_core::fees::assemble_with_auto_fee(&intent, std::slice::from_ref(&funding), &spk, &network, feerate).unwrap();
-        asm.entries.iter().map(|e| e.amount).sum::<u64>() - asm.tx.outputs.iter().map(|o| o.value).sum::<u64>()
-    };
-    (bounty, fee_at)
-}
-
-/// `MAX_FEE_SOMPI` bounds one transaction and a tick builds one exit per wallet input, so only the
-/// outlay check keeps a fee under its bounty.
-#[tokio::test]
-#[expect(clippy::cast_precision_loss, reason = "sompi amounts stay far below 2^53")]
-async fn an_exit_that_costs_more_than_its_bounty_is_not_submitted() {
-    use dotk_core::MAX_FEE_SOMPI;
-    let (h, w, seed, key) = outlay_boot().await;
-    let (bounty, fee_at) = exit_pricing(&h, &w, &key, &seed);
-    // Far above the relay floor the fee is proportional to the feerate.
-    let per_feerate = fee_at(1000.0) as f64 / 1000.0;
-    let (over, under) = ((bounty + MAX_FEE_SOMPI) as f64 / 2.0 / per_feerate, bounty as f64 * 0.98 / per_feerate);
-    let (fee_over, fee_under) = (fee_at(over), fee_at(under));
-    assert!(
-        bounty < fee_over && fee_over < MAX_FEE_SOMPI,
-        "a fee of {fee_over} must sit between the bounty {bounty} and the {MAX_FEE_SOMPI} ceiling, or this test proves nothing"
-    );
-    assert!(bounty * 95 / 100 < fee_under && fee_under < bounty, "a fee of {fee_under} must sit just under the bounty {bounty}");
-
-    h.sim.set_feerate(over);
-    h.sim.clear_queried();
-    h.sim.advance_daa(30);
-    let deed_addr = pending_deed_address(&h, &key).await;
-    h.wait_until("the evictor reached the squat", || async { h.sim.was_queried(&deed_addr) }).await;
-    let probes = h.sim.utxo_calls();
-    h.wait_until("ten more probes", || async { h.sim.utxo_calls() >= probes + 10 }).await;
-    assert_eq!(h.sim.submitted_count(), 0, "an exit paying {fee_over} to free {bounty} must not be submitted");
-    let wallet = h.sim.utxos_by_addresses(&[payout_address()]).await.unwrap();
-    assert!(wallet.len() == 1 && wallet[0].txid == seed.txid, "the wallet input is not consumed");
-
-    h.sim.set_feerate(under);
-    h.wait_until("the evict submitted once it pays", || async { h.sim.submitted_count() >= 1 }).await;
-    h.sim.add_block(vec![]);
-    h.wait_until("squat row deleted by the evict event", || async { h.deed_row(&key).await.is_none() }).await;
-    let wallet = h.sim.utxos_by_addresses(&[payout_address()]).await.unwrap();
-    assert_eq!(wallet.len(), 1, "the bounty and the funding change are the same output");
-    assert_eq!(wallet[0].amount, seed.outputs[0].value + bounty - fee_under, "the kept input paid the fee this feerate prices");
-    h.stop().await;
-}
-
-/// The wallet holds one input and the candidate order is fixed, so a target that takes the input
-/// without acting will starve the squat behind it on every tick.
-#[tokio::test]
-async fn a_target_that_declines_at_the_probe_does_not_consume_the_wallet() {
-    let (h, mut w) = standard_boot("evict_probe_decline", evictor_args()).await;
-    let (blocks, squat_key) = squat_blocks(&mut w);
-    for b in blocks {
-        h.sim.add_block(b);
-    }
-    h.wait_until("squat tracked", || async { h.deed_row(&squat_key).await.is_some() }).await;
-    assert!(h.wait_selftest().await.proven);
-
-    // A ripe PENDING row at the lowest key that the chain never held, so the probe declines it first on every tick.
-    let phantom = [0x00u8; 32];
-    {
-        let mut conn = h.app.backends.db.acquire().await.unwrap();
-        let row = DeedRow::pending([0x99; 32], ([0xEE; 32], 0), 120_000_000, 1);
-        dotk_indexer::db::upsert_deed(&mut conn, &phantom, &row).await.unwrap();
-    }
-    h.sim.advance_daa(30);
-
-    h.wait_until("the squat is evicted despite the phantom ahead of it", || async { h.sim.submitted_count() >= 1 }).await;
-    let state = dotk_core::state::DeedState::pending(phantom, [0x99; 32]);
-    let probed = h.app.deployment.deed_address(&state).unwrap();
-    assert!(h.sim.was_queried(&probed), "the phantom was reached and probed");
-    h.stop().await;
-}
-
-#[tokio::test]
-async fn a_clock_set_too_early_does_not_starve_a_ripe_squat() {
-    let (h, mut w) = standard_boot("evict_early_clock", evictor_args()).await;
-    let (s, a) = w.register("alice", &OWNER_A);
-    h.sim.add_block(vec![s, a]);
-    let lo_name = name_above(&dotk_core::key_of("alice"), "first");
-    let mid = name_above(&dotk_core::key_of(&lo_name), "mid");
-    let hi_name = name_above(&dotk_core::key_of(&mid), "second");
-    let (lo, hi) = (dotk_core::key_of(&lo_name), dotk_core::key_of(&hi_name));
-    let (ms, ma) = w.register(&mid, &OWNER_A);
-    h.sim.add_block(vec![ms, ma, w.split(&hi_name, &OWNER_B)]);
-    h.wait_until("the older squat tracked", || async { h.deed_row(&hi).await.is_some() }).await;
-    assert!(h.wait_selftest().await.proven);
-    h.sim.advance_daa(15);
-    h.sim.add_block(vec![w.split(&lo_name, &OWNER_B)]);
-    h.wait_until("the younger squat tracked", || async { h.deed_row(&lo).await.is_some() }).await;
-    sqlx::query("UPDATE deeds SET accepted_daa = 1 WHERE key = $1").bind(lo.as_slice()).execute(&h.app.backends.db).await.unwrap();
-
-    h.sim.advance_daa(10);
-    h.wait_until("the ripe squat evicted", || async { h.sim.submitted_count() >= 1 }).await;
-    h.sim.add_block(vec![]);
-    h.wait_until("its row deleted", || async { h.deed_row(&hi).await.is_none() }).await;
-    assert!(h.deed_row(&lo).await.is_some());
-    h.stop().await;
-}
-
-/// Once an exit takes the last input, every deed above it waits for the change to confirm.
-#[tokio::test]
-async fn an_exhausted_wallet_ends_the_tick() {
-    let (h, mut w) = standard_boot("evict_wallet_bound", evictor_args()).await;
-    let (s, a) = w.register("alice", &OWNER_A);
-    h.sim.add_block(vec![s, a]);
-    // A live name between the squats keeps the upper squat's flanks out of the lower one's evict.
-    let lo_name = name_above(&dotk_core::key_of("alice"), "first");
-    let mid = name_above(&dotk_core::key_of(&lo_name), "mid");
-    let hi_name = name_above(&dotk_core::key_of(&mid), "second");
-    let (lo, hi) = (dotk_core::key_of(&lo_name), dotk_core::key_of(&hi_name));
-    let (ms, ma) = w.register(&mid, &OWNER_A);
-    let (f, sec) = (w.split(&lo_name, &OWNER_B), w.split(&hi_name, &OWNER_B));
-    h.sim.add_block(vec![ms, ma, f, sec]);
-    h.wait_until("both squats tracked", || async { h.deed_row(&hi).await.is_some() && h.deed_row(&lo).await.is_some() }).await;
-    // The startup pass probes every derived address, so the window opens after it.
-    assert!(h.wait_selftest().await.proven);
-    h.sim.clear_queried();
-    h.sim.advance_daa(30);
-
-    // The mempool holds the change, so the wallet stays empty on every later tick.
-    h.wait_until("the lower squat's evict submitted", || async { h.sim.submitted_count() >= 1 }).await;
-    let probes = h.sim.utxo_calls();
-    h.wait_until("ten more probes", || async { h.sim.utxo_calls() >= probes + 10 }).await;
-
-    let (lo_addr, hi_addr) = (pending_deed_address(&h, &lo).await, pending_deed_address(&h, &hi).await);
-    assert!(h.sim.was_queried(&lo_addr), "the lower squat takes the only input");
-    assert!(!h.sim.was_queried(&hi_addr), "and the tick stops there, so the deed above it is never probed");
-    h.stop().await;
-}
-
-async fn pending_deed_address(h: &Harness, key: &[u8; 32]) -> kaspa_addresses::Address {
-    let claim = h.deed_row(key).await.and_then(|r| r.claim).expect("a PENDING row with a claim");
-    h.app.deployment.deed_address(&dotk_core::state::DeedState::pending(*key, claim)).unwrap()
-}
-
-/// A `p2sh/v1` owner that is the script hash of a flanking gap approves every exit merge, because each one carries that gap.
-/// A stranger can end such a deed, and its owner can never move it.
-#[tokio::test]
-async fn the_second_scan_releases_a_deed_owned_by_its_own_neighbor() {
-    let (h, mut w) = standard_boot("evict_stranger", evictor_args()).await;
-    let alice = dotk_core::key_of("alice");
-    let (s, a) = w.register("alice", &OWNER_A);
-    h.sim.add_block(vec![s, a]);
-    h.wait_until("alice active", || async { matches!(h.deed_row(&alice).await, Some(r) if r.kind == RowKind::Active) }).await;
-    assert_eq!(h.sim.submitted_count(), 0, "a healthy registration is not the evictor's business");
-
-    let owner = gap_script_hash(&w.flanks(&alice).0.state);
-    let tr = w.transfer_to_script("alice", &owner);
-    h.sim.add_block(vec![tr]);
-    h.wait_until("script-owned", || async {
-        matches!(h.deed_row(&alice).await, Some(r) if r.owner_type == Some(OwnerType::ScriptHash as u8))
-    })
-    .await;
-    let devfund_before = devfund_amounts(&h).await;
-
-    h.wait_until("stranger release submitted", || async { h.sim.submitted_count() >= 1 }).await;
-    h.sim.add_block(vec![]);
-    h.wait_until("row deleted by the release event", || async { h.deed_row(&alice).await.is_none() }).await;
-
-    let released = h.sim.submitted_sig_scripts();
-    assert_eq!(released.len(), 1);
-    assert_eq!(released[0].len(), 4, "three covenant seats plus the funding input");
-    assert!(!released[0][3].is_empty(), "the funding input carries the signature that commits to the payout");
-    assert_eq!(devfund_amounts(&h).await, devfund_before, "a release pays the devfund nothing: the deposit went back at activation");
-
-    let t = templates();
-    let hits = h.sim.utxos_by_addresses(&[payout_address()]).await.unwrap();
-    assert_eq!(hits.len(), 1, "the bounty and the funding change are the same output");
-    let bounty = hits[0].amount - PAYOUT_SEED_VALUE;
-    assert!(bounty > t.params.bond && bounty < t.params.bond + t.params.gap_value, "bond plus gap value less the fee, got {bounty}");
-    assert!(h.next_verdict().await.proven, "the registry is left exactly as any other exit leaves it");
-    h.stop().await;
-}
-
-/// An unfunded evictor that reaches the second scan still submits nothing, so the gate is measured here and not
-/// through its effects.
-#[tokio::test]
-async fn only_a_funded_evictor_scans_for_deeds_a_stranger_can_end() {
-    use dotk_indexer::evictor::{Exit, scan_targets};
-    let pool = fresh_pool("scan_targets").await;
-    dotk_indexer::db::migrate(&pool).await.unwrap();
-    let mut conn = pool.acquire().await.unwrap();
-    let watch = genesis_file().watch_templates().unwrap();
-    let k = |b: u8| [b; 32];
-    let hash_of = |lo, hi| dotk_core::blake2b(&templates().gap.materialize(&GapState { lo, hi }.encode()).unwrap());
-    // A deed at a keyspace bound has the flanks that a scan blind to real neighbors also derives, so every deed sits inside.
-    // The exposed deeds sort below the squat, so only a merged order of the two scans passes.
-    let rows = [
-        (k(1), DeedRow::active("neighbor-below".into(), 0, k(0xb1), (k(0xa1), 0), 20_000_000)),
-        (k(2), DeedRow::active("stuck-by-pred".into(), 3, hash_of(k(1), k(2)), (k(0xa2), 0), 20_000_000)),
-        (k(3), DeedRow::active("healthy".into(), 3, k(0x5c), (k(0xa3), 0), 20_000_000)),
-        (k(4), DeedRow::active("stuck-by-succ".into(), 3, hash_of(k(4), k(5)), (k(0xa4), 0), 20_000_000)),
-        (k(5), DeedRow::pending(k(0x55), (k(0xa5), 2), 120_000_000, 100)),
-    ];
-    for (key, row) in &rows {
-        dotk_indexer::db::upsert_deed(&mut conn, key, row).await.unwrap();
-    }
-
-    assert_eq!(
-        scan_targets(&mut conn, Some(&watch), 200).await.unwrap(),
-        vec![(k(2), Exit::StrangerRelease), (k(4), Exit::StrangerRelease), (k(5), Exit::Evict)],
-        "both scans in ONE ascending order; both flank directions found; and NOT the healthy \
-         script-owned name at k(3), which is a candidate the verdict rejects"
-    );
-    assert_eq!(
-        scan_targets(&mut conn, None, 200).await.unwrap(),
-        vec![(k(5), Exit::Evict)],
-        "an unfunded evictor never even looks at the second scan's candidates"
-    );
-}
-
-/// `hidden` splits before boot and stays unseen, so the registry never proves. The squat's own
-/// flanks are real, and an exit proves its deed and both flanks on chain, so the evictor runs.
-#[tokio::test]
-async fn evictor_runs_on_a_failing_verdict() {
-    let hidden = "hidden-low";
-    let hidden_key = dotk_core::key_of(hidden);
-    let mid = name_above(&hidden_key, "mid");
-    let squat = name_above(&dotk_core::key_of(&mid), "top");
-    let squat_key = dotk_core::key_of(&squat);
-
-    let pool = fresh_pool("evict_unvalidated").await;
-    dotk_indexer::db::migrate(&pool).await.unwrap();
-    let (mut w, genesis_tx) = World::new();
-    let sim = Arc::new(SimKaspad::new(Prefix::Testnet, vec![genesis_tx, payout_seed_tx()]));
-    let sh = w.split(hidden, &OWNER_B);
-    sim.add_block(vec![sh]);
-    let sm = w.split(&mid, &OWNER_B);
-    sim.add_block(vec![sm]);
-    let start = sim.dag_info().await.unwrap().virtual_parent;
-    let h = Harness::boot(pool, sim, evictor_args(), start);
-
-    let ss = w.split(&squat, &OWNER_B);
-    h.sim.add_block(vec![ss]);
-    h.wait_until("squat tracked", || async { matches!(h.deed_row(&squat_key).await, Some(r) if r.kind == RowKind::Pending) }).await;
-    h.sim.advance_daa(30);
-
-    let report = h.wait_selftest().await;
-    assert!(!report.proven, "the never-observed split leaves a blind spot: {report:?}");
-    h.wait_until("evict submitted on the chain's own evidence", || async { h.sim.submitted_count() >= 1 }).await;
-    h.stop().await;
-}
 
 /// An owner who re-transfers a name faster than the pipeline follows keeps its key failing on
 /// every attempt. The journal shows the key in flux, so it is withheld and no verdict fails.
@@ -364,7 +29,7 @@ async fn a_name_in_flux_is_withheld_and_fails_no_verdict() {
     // Twelve distinct owners, so any lag of the table behind the chain moves the deed address.
     let queue: Vec<_> = (1..=12).map(|seed| w.transfer("alice", &curve_owner(seed))).collect();
     let queue = Arc::new(Mutex::new(VecDeque::from(queue)));
-    h.sim.clear_queried();
+    h.sim.reset_utxo_calls();
     churn(&h.sim, queue.clone(), 1);
     let report = h.selftest_now().await;
     assert!(report.proven && report.repaired.demoted == 0, "{report:?}");
@@ -416,7 +81,7 @@ async fn a_fresh_transfer_on_every_attempt_still_publishes() {
     let lowest = gap_address(&h, KEY_MIN, *keys.iter().min().unwrap());
     let queue: Vec<_> = names.iter().map(|n| w.transfer(n, &OWNER_B)).collect();
     let queue = Arc::new(Mutex::new(VecDeque::from(queue)));
-    split_after(&h.sim, queue.clone(), lowest.clone());
+    mine_after_query(&h.sim, queue.clone(), lowest.clone());
     let report = h.selftest_now().await;
     h.sim.clear_hooks();
     assert!(report.proven && report.published, "{report:?}");
@@ -464,7 +129,7 @@ async fn a_gap_in_flux_still_publishes_the_proof() {
     // The lowest gap keeps its address across the pass, and every attempt probes it first.
     let lowest = gap_address(&h, KEY_MIN, alice);
     let splits = Arc::new(Mutex::new(splits));
-    split_after(&h.sim, splits.clone(), lowest);
+    mine_after_query(&h.sim, splits.clone(), lowest);
     let report = h.selftest_now().await;
     assert!(report.proven && report.published, "{report:?}");
     assert!(report.blind_spots.iter().any(|[lo, _]| *lo == hex32(&alice)), "the gap is reported in flux: {report:?}");
@@ -501,7 +166,7 @@ async fn a_hole_beside_a_gap_in_flux_is_never_published() {
     // Two attempts probe two gaps and one deed each, so call 7 opens the third attempt, after
     // its export. The hook waits for the stream to discover the hole's lower key.
     let split = w.split(&name_inside(&alice, &x1_key, "beside"), &OWNER_B);
-    h.sim.clear_queried();
+    h.sim.reset_utxo_calls();
     h.sim.after_utxo_calls(7, {
         let (sim, app) = (h.sim.clone(), h.app.clone());
         move || async move {
@@ -547,23 +212,6 @@ async fn alice_and_two_above(h: &Harness, w: &mut World, salts: [&str; 2]) -> ([
     h.wait_until("all three", || async { h.deed_row(&keys.1).await.is_some() }).await;
     assert!(h.selftest_now().await.proven);
     keys
-}
-
-type TxQueue = Arc<Mutex<VecDeque<SimTx>>>;
-
-/// Mines one queued split after each probe of `addr`, so the chain moves under every attempt.
-fn split_after(sim: &Arc<SimKaspad>, queue: TxQueue, addr: kaspa_addresses::Address) {
-    let key = addr.clone();
-    sim.after_query_of(&key, {
-        let sim = sim.clone();
-        move || async move {
-            let next = queue.lock().unwrap().pop_front();
-            if let Some(tx) = next {
-                sim.add_block(vec![tx]);
-                split_after(&sim, queue, addr);
-            }
-        }
-    });
 }
 
 /// A UTXO the pipeline has not reached is withheld and left to the stream, so the transfer's
@@ -636,7 +284,7 @@ async fn selftest_neither_runs_nor_repairs_while_behind() {
 
     let phantom = plant_phantom(&h).await;
     fall_behind(&h.app.progress);
-    h.sim.clear_queried();
+    h.sim.reset_utxo_calls();
     assert!(matches!(run_pass(&h.app).await, Outcome::Behind), "abandoned, not a verdict");
     let after = h.app.verdict.health.read().await.selftest.clone().unwrap();
     assert_eq!(after.finished_ms, good.finished_ms, "the previous verdict stands, unchanged");
@@ -731,7 +379,7 @@ async fn a_node_whose_sink_falls_back_midway_is_replaced() {
     let phantom = plant_phantom(&h).await;
     let pins = h.sim.pin_calls();
     let sim = h.sim.clone();
-    h.sim.clear_queried();
+    h.sim.reset_utxo_calls();
     h.sim.after_utxo_calls(1, move || async move { sim.set_probe_sink_lag(1) });
     let report = h.selftest_now().await;
     assert!(report.proven && report.repaired.dropped == 1, "{report:?}");
@@ -753,7 +401,7 @@ async fn a_pass_on_a_node_behind_the_pipeline_writes_nothing() {
 
     let phantom = plant_phantom(&h).await;
     h.sim.set_probe_sink_lag(1);
-    h.sim.clear_queried();
+    h.sim.reset_utxo_calls();
     assert!(matches!(run_pass(&h.app).await, Outcome::Errored), "abandoned, not a verdict");
     assert_eq!(
         h.app.verdict.health.read().await.selftest.clone().unwrap().finished_ms,
@@ -786,7 +434,7 @@ async fn abandons_midway(name: &str, sabotage: fn(&Harness), abandoned: fn(&Outc
         dotk_indexer::db::delete_deed(&mut conn, &hidden_key).await.unwrap();
     };
     damage().await;
-    h.sim.clear_queried();
+    h.sim.reset_utxo_calls();
     let report = h.selftest_now().await;
     let r = &report.repaired;
     assert!(report.proven && (r.rewritten, r.demoted, r.readopted + r.bridged) == (1, 1, 1), "{report:?}");
@@ -805,7 +453,7 @@ async fn abandons_midway(name: &str, sabotage: fn(&Harness), abandoned: fn(&Outc
 async fn abandon_after_call(h: &Arc<Harness>, n: usize, sabotage: fn(&Harness), abandoned: fn(&Outcome) -> bool) {
     let before = h.app.verdict.health.read().await.selftest.clone().unwrap().finished_ms;
     let at_fall = Arc::new(tokio::sync::Mutex::new(None));
-    h.sim.clear_queried();
+    h.sim.reset_utxo_calls();
     h.sim.after_utxo_calls(n, {
         let (h, at_fall) = (h.clone(), at_fall.clone());
         move || async move {

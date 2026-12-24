@@ -40,7 +40,7 @@ pub(crate) fn neighborhood(
     }
 }
 
-/// Shared by the point query, the evictor and the repair, so they agree on a deed's neighbors. A missing
+/// Shared by the point query and the repair, so they agree on a deed's neighbors. A missing
 /// `below` or `above` stands for the keyspace bound.
 pub(crate) fn flanks(key: &[u8; 32], below: Option<[u8; 32]>, above: Option<[u8; 32]>) -> (GapState, GapState) {
     (span(below, Some(*key)), span(Some(*key), above))

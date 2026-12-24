@@ -234,7 +234,7 @@ fn check_outpoints(
 }
 
 /// A PENDING deed's UTXO is the split's own output, so its DAA is the stored one exactly, and it
-/// is the evictor's clock, so it is proven. An ACTIVE row's UTXO is a later transaction's, so its
+/// is the eviction clock, so it is proven. An ACTIVE row's UTXO is a later transaction's, so its
 /// column stays a claim that the chain only bounds.
 fn clock_refuted(row: &DeedRow, seen_daa: u64) -> bool {
     match row.kind {
